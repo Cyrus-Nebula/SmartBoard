@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QMainWindow, QToolBar, QPushButton, QSlider, QFileDialog, QMessageBox, QWidget, QLabel,
 )
 
-from .whiteboard import WhiteboardScene
+from .whiteboard import WhiteboardScene, BACKGROUND_THEMES
 from .view import WhiteboardView
 from .ai_link import AITeacher, board_dict_to_text
 from .autosave import DraftManager, DEFAULT_INTERVAL_MS
@@ -39,6 +39,9 @@ class MainWindow(QMainWindow):
         # 当前激活画笔颜色（用于工具栏高亮），默认取调色板第一色
         self._active_color = _PALETTE[0]
         self._color_buttons = {}   # hex -> QPushButton
+        # 当前背景主题（白板 / 黑板 / 护眼绿），取自场景，随文件载入同步
+        self._active_bg = self.board.scene().background_color()
+        self._bg_buttons = {}      # hex -> QPushButton
 
         self._build_toolbar()
         self._build_statusbar()
@@ -46,6 +49,8 @@ class MainWindow(QMainWindow):
 
         # 工具栏状态联动：场景笔迹变化时刷新撤销/重做/清空按钮可用态
         self.board.scene().strokesChanged.connect(self._refresh_actions)
+        # 背景变化（工具栏切换 / 载入 / 草稿恢复）同步工具栏与状态栏
+        self.board.scene().backgroundChanged.connect(self._on_background_changed)
         self._refresh_color_buttons()
         self._refresh_actions()
 
@@ -88,6 +93,22 @@ class MainWindow(QMainWindow):
             )
             tb.addWidget(btn)
             self._color_buttons[hex_color] = btn
+
+        tb.addSeparator()
+
+        # 背景主题：白板 / 黑板 / 护眼绿。教学常用的一键切换，投影与长时间
+        # 书写更舒适。切换时自动同步重着色橡皮笔迹并随白板文件持久化。
+        tb.addWidget(self._label("背景"))
+        for label, hex_color, text_color in BACKGROUND_THEMES:
+            btn = QPushButton(label)
+            btn.setFixedSize(38, 26)
+            btn.setToolTip("切换背景：%s" % label)
+            btn.clicked.connect(
+                lambda _checked=False, c=hex_color: self._pick_background(c)
+            )
+            tb.addWidget(btn)
+            self._bg_buttons[hex_color] = btn
+        self._refresh_bg_buttons()
 
         tb.addSeparator()
 
@@ -210,10 +231,15 @@ class MainWindow(QMainWindow):
         if scale <= 0.0:
             scale = 1.0
         zoom_part = " | 缩放 %d%%" % int(round(scale * 100.0))
+        bg_label = next(
+            (t[0] for t in BACKGROUND_THEMES if t[1].lower() == self._active_bg.lower()),
+            "自定义",
+        )
+        bg_part = " | 背景 " + bg_label
         undo = "可撤销" if scene.can_undo() else "不可撤销"
         redo = "可重做" if scene.can_redo() else "不可重做"
-        text = "工具：%s%s%s%s%s%s | 笔迹 %d 条 | %s | %s" % (
-            tool, color_part, width_part, grid_part, natural_part, zoom_part,
+        text = "工具：%s%s%s%s%s%s%s | 笔迹 %d 条 | %s | %s" % (
+            tool, color_part, width_part, grid_part, natural_part, bg_part, zoom_part,
             scene.count(), undo, redo,
         )
         self._status_label.setText(text)
@@ -260,6 +286,7 @@ class MainWindow(QMainWindow):
         add("G", lambda: self._toggle_grid(not self.board.is_grid_enabled()))  # 网格开关
         add("H", lambda: self._toggle_highlighter(not self.board.highlighter))  # 荧光笔开关
         add("L", lambda: self._toggle_laser(not self.board.is_laser_mode()))  # 激光笔开关
+        add("B", self._cycle_background)                 # 背景主题循环切换
 
     # -- 状态联动 --
     def _refresh_color_buttons(self):
@@ -275,6 +302,61 @@ class MainWindow(QMainWindow):
                 btn.setStyleSheet(
                     "background-color: %s; border: 1px solid #888;" % hex_color
                 )
+
+    def _refresh_bg_buttons(self):
+        """高亮当前背景主题按钮（含自定义背景时全部不高亮）。"""
+        for hex_color, btn in self._bg_buttons.items():
+            theme = next(
+                (t for t in BACKGROUND_THEMES if t[1].lower() == hex_color.lower()),
+                None,
+            )
+            label, _, text_color = theme if theme else ("?", "#000000", "#000000")
+            active = hex_color.lower() == self._active_bg.lower()
+            border = "3px solid #FFD54F" if active else "1px solid #888"
+            btn.setStyleSheet(
+                "background-color: %s; color: %s; border: %s;"
+                % (hex_color, text_color, border)
+            )
+            btn.setText(label)
+
+    # -- 背景主题 --
+    @staticmethod
+    def _visible_pen_color(bg_hex, pen_hex):
+        """保证当前画笔色在背景上可见：对比度过低时换为该主题建议墨色。
+
+        只影响「之后」的书写，不改已有笔迹。阈值 60（QColor.lightness 0~255）
+        足以拦住「白底白笔 / 黑底黑笔」，又不会误伤红、蓝等彩色墨迹。
+        """
+        bg, pen = QColor(bg_hex), QColor(pen_hex)
+        if not bg.isValid() or not pen.isValid():
+            return pen_hex
+        if abs(bg.lightness() - pen.lightness()) < 60:
+            return "#FFFFFF" if bg.lightness() < 128 else "#1A1A1A"
+        return pen_hex
+
+    def _pick_background(self, hex_color):
+        """切换背景主题：先保证墨迹可辨，再由场景完成重着色与持久化数据更新。"""
+        new_pen = self._visible_pen_color(hex_color, self._active_color)
+        if new_pen != self._active_color:
+            self._pick_color(new_pen)  # 复用选色逻辑，同步颜色按钮与状态栏
+        # 场景发 backgroundChanged，_on_background_changed 统一同步工具/状态栏
+        self.board.scene().set_background(hex_color)
+
+    def _cycle_background(self):
+        """快捷键 B：按 白板 → 黑板 → 护眼绿 顺序循环切换背景。"""
+        current = self._active_bg.lower()
+        for i, theme in enumerate(BACKGROUND_THEMES):
+            if theme[1].lower() == current:
+                hex_color = BACKGROUND_THEMES[(i + 1) % len(BACKGROUND_THEMES)][1]
+                self._pick_background(hex_color)
+                return
+        self._pick_background(BACKGROUND_THEMES[0][1])
+
+    def _on_background_changed(self, hex_color):
+        """场景背景变化（工具栏 / 载入 / 草稿恢复）后同步按钮与状态栏。"""
+        self._active_bg = hex_color
+        self._refresh_bg_buttons()
+        self._update_status()
 
     def _refresh_actions(self):
         """根据场景状态启用/禁用 撤销 / 重做 / 清空 按钮。"""

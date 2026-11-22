@@ -36,6 +36,31 @@ SIMPLIFY_EPSILON = 1.5
 HL_ALPHA = 0.4
 
 
+# ---------------------------------------------------------------------------
+# 背景主题：白板 / 黑板 / 护眼绿（教学常用），一键切换并随白板文件持久化。
+# 橡皮擦以「背景色覆盖」方式擦除，故背景变化时须同步重着色已提交的橡皮笔迹，
+# 否则旧橡皮区域会在新背景上留下明显色块。默认白色主题不写入 background 字段，
+# 老白板文件与既有序列化/导出行为完全不变。
+# ---------------------------------------------------------------------------
+
+DEFAULT_BACKGROUND = "#ffffff"
+
+# (显示名, 背景色 hex, 该背景上按钮/墨迹的建议色)
+BACKGROUND_THEMES = [
+    ("白板", "#FFFFFF", "#1A1A1A"),
+    ("黑板", "#1E1E1E", "#FFFFFF"),
+    ("护眼绿", "#E3F0E3", "#1A1A1A"),
+]
+
+
+def _grid_color_for(background):
+    """依据背景明暗给出极淡的网格线色：深色底提亮、浅色底略压暗。"""
+    c = QColor(background)
+    if not c.isValid():
+        return QColor("#E6E6E6")
+    return c.lighter(180) if c.lightness() < 128 else c.lighter(94)
+
+
 def _perp_distance(point, a, b):
     """点 point 到线段 a→b 的垂直距离；a==b（零长线段）时退化为到点的距离。
 
@@ -333,10 +358,17 @@ class WhiteboardScene(QGraphicsScene):
 
     # 笔迹集合发生变化（增/删/清空/载入）时发出，供界面联动刷新按钮可用态
     strokesChanged = Signal()
+    # 背景色变化时发出（新 hex），供工具栏勾选态与状态栏同步（含载入/草稿恢复）
+    backgroundChanged = Signal(str)
 
     def __init__(self, background=None):
         super(WhiteboardScene, self).__init__()
-        self._bg = QColor(background) if background is not None else QColor("#FFFFFF")
+        self._bg = QColor(background) if background is not None else QColor(DEFAULT_BACKGROUND)
+        if not self._bg.isValid():
+            self._bg = QColor(DEFAULT_BACKGROUND)
+        # 构造时显式指定背景的调用方（测试/嵌入场景）优先于文件内的 background，
+        # 保持 WhiteboardScene.from_dict(data, background=...) 既有语义不变。
+        self._background_explicit = background is not None
         self.setBackgroundBrush(QBrush(self._bg))
         self._strokes = []                 # 已提交笔迹（绘制顺序）
         self._items = {}                   # Stroke -> QGraphicsPathItem
@@ -353,6 +385,45 @@ class WhiteboardScene(QGraphicsScene):
         self._grid_enabled = False
         self._grid_size = 40.0             # 网格间距（场景坐标，px）
         self._grid_color = QColor("#E6E6E6")  # 极淡灰，投影下不喧宾夺主
+
+    # -- 背景主题 --
+    def background_color(self):
+        """返回当前背景色（小写 6 位 hex，如 '#ffffff'）。"""
+        return self._bg.name()
+
+    def set_background(self, color):
+        """切换背景主题，并同步重着色已提交的橡皮擦笔迹。
+
+        橡皮擦以背景色覆盖方式擦除（见 _attach / SVG / PNG 导出），背景改变后
+        旧橡皮笔迹若仍用旧背景色，会在新背景上留下明显色块。这里按每条橡皮笔迹
+        原有的渲染方式（变宽填充 or 固定宽度画笔）仅替换颜色，不改路径、层叠
+        顺序、撤销栈与序列化结构。返回是否发生了实际改变；非法色/同色返回 False，
+        保证幂等。
+        """
+        try:
+            c = QColor(color)
+        except (TypeError, ValueError):
+            return False
+        if not c.isValid() or c.name() == self._bg.name():
+            return False
+        self._bg = c
+        self.setBackgroundBrush(QBrush(c))
+        for stroke, item in self._items.items():
+            if not stroke.eraser:
+                continue
+            if stroke.uses_variable_width():
+                item.setBrush(QBrush(c))
+                item.setPen(Qt.NoPen)
+            else:
+                item.setPen(QPen(c, stroke.width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        # 网格画在背景层，随明暗调整对比度；默认白板保持原色，零回归
+        self._grid_color = (
+            QColor("#E6E6E6") if c.name() == DEFAULT_BACKGROUND
+            else _grid_color_for(c)
+        )
+        self.update()
+        self.backgroundChanged.emit(self._bg.name())
+        return True
 
     # -- 公开访问器（便于测试与外部读取）--
     def count(self):
@@ -539,7 +610,12 @@ class WhiteboardScene(QGraphicsScene):
 
     # -- 序列化 --
     def to_dict(self):
-        return {"version": 1, "strokes": [s.to_dict() for s in self._strokes]}
+        d = {"version": 1, "strokes": [s.to_dict() for s in self._strokes]}
+        # 默认白色主题不写入 background，保持老文件结构逐字节一致；
+        # 非默认主题随文件持久化，载入后橡皮擦与导出底色能正确还原。
+        if self._bg.name() != DEFAULT_BACKGROUND:
+            d["background"] = self._bg.name()
+        return d
 
     def to_json(self):
         return json.dumps(self.to_dict(), ensure_ascii=False)
@@ -554,6 +630,16 @@ class WhiteboardScene(QGraphicsScene):
         """
         if not isinstance(data, dict):
             raise ValueError("白板文件格式无效：根节点应为 JSON 对象")
+        # 与笔迹一样，背景色也在「替换场景之前」解析校验，保持载入原子性：
+        # 非法背景色整体失败且不触碰当前白板。显式背景的场景忽略文件字段。
+        bg = None
+        if not self._background_explicit and data.get("background") is not None:
+            try:
+                bg = QColor(data.get("background"))
+            except (TypeError, ValueError):
+                raise ValueError("白板文件格式无效：背景色非法")
+            if not bg.isValid():
+                raise ValueError("白板文件格式无效：背景色非法")
         raw = data.get("strokes", []) or []
         parsed = []
         for idx, sd in enumerate(raw):
@@ -569,6 +655,10 @@ class WhiteboardScene(QGraphicsScene):
                 )
         # 全部解析成功后再替换场景内容，确保「半途失败不丢当前白板」
         self.clear_all()
+        # 应用文件背景：此时场景已清空，无需逐条重着色橡皮笔迹；
+        # 兼容旧文件（无 background 字段）时保持原背景不变。
+        if bg is not None:
+            self.set_background(bg)
         for s in parsed:
             self._attach(s)
         # 载入是「显式替换」操作（损坏文件已被原子性保护拦截），不把它变成
