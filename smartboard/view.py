@@ -22,6 +22,13 @@ from .pen_cursor import PenCursorOverlay, ERASER_RING_COLOR
 from .laser import LaserPointerOverlay
 
 
+# 按住 Shift 落笔并拖动时的直线约束：除把笔迹拉直为「起点→终点」两点外，
+# 还将端点方向吸附到 SHIFT_SNAP_DEG 的整数倍（水平 / 垂直 / 正斜线），
+# 便于教师画坐标轴、几何图形与规整分割线。设为 0 可关闭吸附、仅保留拉直。
+# 该约束只在「落笔瞬间持有 Shift」时生效，默认书写行为完全不变。
+SHIFT_SNAP_DEG = 45.0
+
+
 class WhiteboardView(QGraphicsView):
     """把鼠标轨迹实时采集为 Stroke，并在抬起时提交到场景。"""
 
@@ -62,6 +69,10 @@ class WhiteboardView(QGraphicsView):
         self._current = None     # 正在绘制的 Stroke
         self._preview = None     # 实时预览的 QGraphicsPathItem
         self._mouse_inside = False  # 鼠标是否位于白板视口内（控制光标环显隐）
+        # Shift 直线约束：落笔瞬间若按住 Shift，则整笔被约束为一条规整直线。
+        # 仅记录按下时刻的修饰键状态（中途松开/按下不改变当前笔），行为可预期。
+        self._shift_line = False
+        self._shift_start = None  # 直线起点（场景坐标），仅 Shift 笔使用
 
         # 画布漫游：滚轮以光标为锚缩放、中键拖拽平移（教学时放大细节 / 漫游大图）。
         # 这些只作用于「视图变换」，不改动场景数据、笔迹、预览环与导出，因此
@@ -280,6 +291,29 @@ class WhiteboardView(QGraphicsView):
             scale = 1.0
         return max(0.5, min(4.0, 1.0 / scale))
 
+    @staticmethod
+    def _snap_straight_endpoint(start, current, snap_deg=SHIFT_SNAP_DEG):
+        """把 current 相对 start 的方向吸附到 snap_deg 的整数倍，返回吸附后的终点。
+
+        纯几何函数（场景坐标，QPointF），仅用标准库数学运算，便于单元验证。
+        - 方向吸附到 45° 整数倍：近水平→水平、近垂直→垂直、近 45°→正斜线；
+        - 长度保持 current 到 start 的原距离，避免吸附后线条长短跳变；
+        - snap_deg <= 0 时原样返回 current（只拉直、不吸附）；
+        - 起终点重合（零长度）时原样返回，避免 atan2 方向不确定。
+        """
+        dx = current.x() - start.x()
+        dy = current.y() - start.y()
+        length = (dx * dx + dy * dy) ** 0.5
+        if length == 0.0 or snap_deg <= 0:
+            return QPointF(current)
+        step = math.radians(float(snap_deg))
+        angle = math.atan2(dy, dx)
+        snapped = round(angle / step) * step
+        return QPointF(
+            start.x() + length * math.cos(snapped),
+            start.y() + length * math.sin(snapped),
+        )
+
     # -- 鼠标事件 --
     def mousePressEvent(self, event):
         if event.button() == Qt.MiddleButton:
@@ -301,6 +335,10 @@ class WhiteboardView(QGraphicsView):
         if event.button() == Qt.LeftButton:
             self._drawing = True
             pos = self.mapToScene(event.pos())
+            # Shift 直线约束：仅在落笔瞬间持有 Shift 时启用，锁定起点。
+            # 后续移动只更新终点，保证整笔是一条规整直线（画坐标轴/几何图形）。
+            self._shift_line = bool(event.modifiers() & Qt.ShiftModifier)
+            self._shift_start = QPointF(pos) if self._shift_line else None
             self._current = Stroke(
                 self.pen_color, self.pen_width, [pos],
                 self.eraser, highlighter=self.highlighter,
@@ -323,13 +361,21 @@ class WhiteboardView(QGraphicsView):
             return
         if self._drawing and self._current is not None:
             pos = self.mapToScene(event.pos())
-            last = self._current.points[-1]
-            # 仅在「屏幕约 1px」对应的场景距离上采样，减少冗余点、保持笔迹干净；
-            # 阈值随缩放自适应（见 _scene_sample_threshold），放大时也采样得足够密。
-            if (pos - last).manhattanLength() >= self._scene_sample_threshold():
-                self._current.points.append(pos)
-                self._current._times.append(event.timestamp())
+            if self._shift_line:
+                # Shift 直线约束：笔迹始终只有「起点 + 吸附终点」两点，
+                # 鼠标沿途轨迹被忽略，预览与提交同源，所见即所得。
+                end = self._snap_straight_endpoint(self._shift_start, pos)
+                self._current.points = [QPointF(self._shift_start), end]
+                self._current._times = [self._current._times[0], event.timestamp()]
                 self._update_preview()
+            else:
+                last = self._current.points[-1]
+                # 仅在「屏幕约 1px」对应的场景距离上采样，减少冗余点、保持笔迹干净；
+                # 阈值随缩放自适应（见 _scene_sample_threshold），放大时也采样得足够密。
+                if (pos - last).manhattanLength() >= self._scene_sample_threshold():
+                    self._current.points.append(pos)
+                    self._current._times.append(event.timestamp())
+                    self._update_preview()
         super(WhiteboardView, self).mouseMoveEvent(event)
 
     def enterEvent(self, event):
