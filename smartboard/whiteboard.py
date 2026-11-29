@@ -135,6 +135,41 @@ def build_smooth_path(points):
 
 
 # ---------------------------------------------------------------------------
+# 几何形状工具（矩形 / 椭圆）：教学板书中常用的规整图形，用「起点 + 终点」
+# 两点即可确定，绘制时实时预览、所见即所得。纯函数构造路径，仅用 PySide6
+# 6.2.4 已具备的 QPainterPath.addRect/addEllipse 公共 API，可独立单测。
+# 作为 Stroke 的可选字段（默认 None），老白板文件无 shape 字段时行为不变，
+# 对既有书写、Shift 直线、橡皮擦、序列化与 PNG/SVG 导出零侵入。
+# ---------------------------------------------------------------------------
+
+SHAPE_RECT = "rect"
+SHAPE_ELLIPSE = "ellipse"
+SUPPORTED_SHAPES = (SHAPE_RECT, SHAPE_ELLIPSE)
+
+
+def build_shape_path(shape, p0, p1):
+    """由起点 p0 / 终点 p1 构造规整几何形状的 QPainterPath。
+
+    - shape 必须是 SUPPORTED_SHAPES 之一，否则返回空路径（安全兜底，绝不抛异常）；
+    - 矩形 / 椭圆均以 p0、p1 为对角顶点，自动取 min/max 兼容任意拖动方向；
+    - 起终点重合（单击未拖动）时 addRect/addEllipse 自然退化为一个点，配合
+      RoundCap 呈现为小圆点，行为可预期。
+    - 纯函数、无副作用，便于单元验证「两种形状 + 方向无关 + 非法值兜底」。
+    """
+    path = QPainterPath()
+    if shape not in SUPPORTED_SHAPES:
+        return path
+    x0, y0 = p0.x(), p0.y()
+    x1, y1 = p1.x(), p1.y()
+    rect = QRectF(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
+    if shape == SHAPE_RECT:
+        path.addRect(rect)
+    else:
+        path.addEllipse(rect)
+    return path
+
+
+# ---------------------------------------------------------------------------
 # 自然笔（速度感知变宽）：让笔迹随书写速度变化粗细，模拟真实钢笔/毛笔手感。
 # 设计要点（兼容 Python 3.7 / PySide6 6.2.4，纯标准库 + Qt 公共 API）：
 # - 速度→宽度映射是纯函数，不依赖 GUI，可单元覆盖、确定可复现；
@@ -290,13 +325,16 @@ class Stroke:
     """
 
     def __init__(self, color, width, points, eraser=False, half_widths=None,
-                 highlighter=False):
-        # type: (QColor, int, list, bool, list, bool) -> None
+                 highlighter=False, shape=None):
+        # type: (QColor, int, list, bool, list, bool, str) -> None
         self.color = QColor(color)
         self.width = int(width)
         self.points = [QPointF(p) for p in points]
         self.eraser = bool(eraser)
         self.highlighter = bool(highlighter)
+        # 几何形状类型（rect / ellipse）；None 表示自由笔迹（默认，兼容旧行为）。
+        # 非法值一律归一为 None，避免脏数据进入渲染/序列化。
+        self.shape = shape if shape in SUPPORTED_SHAPES else None
         # 仅当长度匹配 points 时才视为有效变宽笔迹，避免脏数据导致渲染异常
         if half_widths is not None and len(half_widths) == len(self.points):
             self._half_widths = [float(h) for h in half_widths]
@@ -312,6 +350,10 @@ class Stroke:
         )
 
     def to_path(self, smooth=True):
+        # 几何形状优先：用首尾两点构造规整形状路径（所见即所得），
+        # 与屏幕预览、PNG/SVG 导出同源；shape 为 None 时走原有自由笔迹分支。
+        if self.shape is not None and len(self.points) >= 2:
+            return build_shape_path(self.shape, self.points[0], self.points[-1])
         if self.uses_variable_width():
             return build_variable_width_path(self.points, self._half_widths)
         if smooth:
@@ -331,6 +373,9 @@ class Stroke:
         # 荧光笔标志仅在开启时写入，默认（关闭）省略以兼容旧文件
         if self.highlighter:
             d["highlighter"] = True
+        # 几何形状类型仅在设置时写入，自由笔迹（默认）省略以兼容旧文件
+        if self.shape is not None:
+            d["shape"] = self.shape
         return d
 
     @classmethod
@@ -346,6 +391,7 @@ class Stroke:
             d.get("eraser", False),
             half_widths=hw,
             highlighter=d.get("highlighter", False),
+            shape=d.get("shape"),
         )
 
 

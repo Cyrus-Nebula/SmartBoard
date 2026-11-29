@@ -16,6 +16,9 @@ from .whiteboard import (
     simplify_with_meta,
     compute_half_widths,
     build_variable_width_path,
+    SHAPE_RECT,
+    SHAPE_ELLIPSE,
+    SUPPORTED_SHAPES,
     SIMPLIFY_EPSILON,
 )
 from .pen_cursor import PenCursorOverlay, ERASER_RING_COLOR
@@ -73,6 +76,13 @@ class WhiteboardView(QGraphicsView):
         # 仅记录按下时刻的修饰键状态（中途松开/按下不改变当前笔），行为可预期。
         self._shift_line = False
         self._shift_start = None  # 直线起点（场景坐标），仅 Shift 笔使用
+
+        # 几何形状工具（矩形 / 椭圆）：默认关闭（shape_mode=None），此时书写与
+        # 既有逻辑完全一致。开启后，落笔只用「起点 + 当前点」两点，实时预览形状，
+        # 抬起时提交一条带 shape 字段的 Stroke。与 Shift 直线一样只认落笔瞬间状态。
+        self.shape_mode = None       # None / "rect" / "ellipse"
+        self._shape_start = None     # 形状起点（场景坐标），仅形状笔使用
+        self._shape_line = False     # 当前笔是否为几何形状笔（落笔瞬间锁定）
 
         # 画布漫游：滚轮以光标为锚缩放、中键拖拽平移（教学时放大细节 / 漫游大图）。
         # 这些只作用于「视图变换」，不改动场景数据、笔迹、预览环与导出，因此
@@ -186,6 +196,7 @@ class WhiteboardView(QGraphicsView):
         # 的状态歧义——对称于开启激光笔时主动退出其他工具的逻辑。
         if on:
             self.highlighter = False
+            self.shape_mode = None  # 橡皮擦与几何形状互斥（双向一致）
             if self.is_laser_mode():
                 self.set_laser_mode(False)
         # 同步预览环：切换样式（橡皮红虚线 / 画笔实心）、直径与显隐
@@ -202,6 +213,7 @@ class WhiteboardView(QGraphicsView):
         self.highlighter = on
         if on:
             self.eraser = False
+            self.shape_mode = None  # 荧光笔与几何形状互斥（双向一致）
             if self.is_laser_mode():
                 self.set_laser_mode(False)
         # 关键修复：从橡皮擦切到荧光笔时 eraser 被内部置 False，但光标环可能仍是
@@ -214,6 +226,32 @@ class WhiteboardView(QGraphicsView):
     def set_variable_width(self, on):
         """开关「自然笔」速度感知变宽：开启后笔迹随书写速度变化粗细。"""
         self.variable_width = bool(on)
+        if self.variable_width:
+            self.shape_mode = None  # 变宽笔与几何形状互斥（形状用固定宽度描边）
+
+    # -- 几何形状工具（矩形 / 椭圆）--
+    def set_shape_mode(self, mode):
+        """设置几何形状绘制模式：None（自由书写）/ "rect" / "ellipse"。
+
+        - 与「画笔 / 橡皮擦 / 荧光笔」互斥：开启形状时退出这些自由笔工具，
+          使形状始终以当前画笔颜色/线宽描边，语义清晰、所见即所得；
+        - 与「激光笔」互斥：开启形状时退出激光笔，避免左键被激光拦截画不出形状；
+        - 与「自然笔（变宽）」互斥：形状用固定宽度描边，关闭速度变宽；
+        - 非法 mode 一律归一为 None（安全兜底）。默认 None，既有行为零变化。
+        """
+        self.shape_mode = mode if mode in SUPPORTED_SHAPES else None
+        if self.shape_mode is not None:
+            self.eraser = False
+            self.highlighter = False
+            self.variable_width = False
+            if self.is_laser_mode():
+                self.set_laser_mode(False)
+        self._sync_cursor()
+        self._update_cursor_visibility()
+
+    def is_shape_mode(self):
+        """当前是否处于几何形状绘制模式（供工具栏/状态栏同步）。"""
+        return self.shape_mode is not None
 
     # -- 激光笔（演示指示点）--
     def set_laser_mode(self, on):
@@ -222,6 +260,9 @@ class WhiteboardView(QGraphicsView):
         纯视图叠加——不产生 Stroke、不进场景、不参与序列化/撤销/导出，
         因此对既有书写、橡皮擦、保存载入与图片导出管线零侵入。默认关闭。
         """
+        on = bool(on)
+        if on:
+            self.shape_mode = None  # 激光笔与几何形状互斥（双向一致）
         self._laser.set_active(on)
         self._update_cursor_visibility()
 
@@ -335,13 +376,20 @@ class WhiteboardView(QGraphicsView):
         if event.button() == Qt.LeftButton:
             self._drawing = True
             pos = self.mapToScene(event.pos())
+            # 几何形状优先：若处于形状模式，锁定起点、整笔为两点规整形状。
+            # 与 Shift 直线互斥（形状模式下忽略 Shift），保证语义唯一、可预期。
+            self._shape_line = self.shape_mode is not None
+            self._shape_start = QPointF(pos) if self._shape_line else None
             # Shift 直线约束：仅在落笔瞬间持有 Shift 时启用，锁定起点。
             # 后续移动只更新终点，保证整笔是一条规整直线（画坐标轴/几何图形）。
-            self._shift_line = bool(event.modifiers() & Qt.ShiftModifier)
+            self._shift_line = (
+                bool(event.modifiers() & Qt.ShiftModifier) and not self._shape_line
+            )
             self._shift_start = QPointF(pos) if self._shift_line else None
             self._current = Stroke(
                 self.pen_color, self.pen_width, [pos],
                 self.eraser, highlighter=self.highlighter,
+                shape=self.shape_mode if self._shape_line else None,
             )
             # 记录落笔时间戳（毫秒），供「自然笔」估算书写速度→笔宽
             self._current._times = [event.timestamp()]
@@ -361,7 +409,13 @@ class WhiteboardView(QGraphicsView):
             return
         if self._drawing and self._current is not None:
             pos = self.mapToScene(event.pos())
-            if self._shift_line:
+            if self._shape_line:
+                # 几何形状：笔迹始终只有「起点 + 当前点」两点，沿途轨迹忽略；
+                # 预览与提交同源（to_path 依据 shape 字段构造规整形状）。
+                self._current.points = [QPointF(self._shape_start), pos]
+                self._current._times = [self._current._times[0], event.timestamp()]
+                self._update_preview()
+            elif self._shift_line:
                 # Shift 直线约束：笔迹始终只有「起点 + 吸附终点」两点，
                 # 鼠标沿途轨迹被忽略，预览与提交同源，所见即所得。
                 end = self._snap_straight_endpoint(self._shift_start, pos)

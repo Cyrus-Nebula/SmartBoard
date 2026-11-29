@@ -29,7 +29,7 @@ class MainWindow(QMainWindow):
         self.board = WhiteboardView(WhiteboardScene(), self)
         self.board.setToolTip(
             "左键书写 · 右键删除笔迹 · 中键拖拽平移 · 滚轮缩放 · "
-            "E 切换橡皮擦 · L 激光笔 · Ctrl+Z 撤销"
+            "E 橡皮擦 · R 矩形 · O 椭圆 · L 激光笔 · Ctrl+Z 撤销"
         )
         self.setCentralWidget(self.board)
 
@@ -135,6 +135,15 @@ class MainWindow(QMainWindow):
             "荧光笔：半透明高亮笔，叠在板书上突出关键结论/公式，不遮挡其下文字"
         )
 
+        # 几何形状（矩形 / 椭圆）：两点拖拽绘制规整图形，教学画坐标轴/示意图刚需。
+        # 默认关闭（自由书写），与橡皮擦/荧光笔/激光笔/自然笔互斥。
+        self._rect_act = self._add_action(tb, "矩形", self._toggle_rect)
+        self._rect_act.setCheckable(True)
+        self._rect_act.setToolTip("矩形：按住左键从起点拖到终点，画规整矩形（快捷键 R）")
+        self._ellipse_act = self._add_action(tb, "椭圆", self._toggle_ellipse)
+        self._ellipse_act.setCheckable(True)
+        self._ellipse_act.setToolTip("椭圆：按住左键从起点拖到终点，画规整椭圆（快捷键 O）")
+
         tb.addSeparator()
 
         # 撤销 / 重做 / 清空
@@ -216,6 +225,9 @@ class MainWindow(QMainWindow):
         elif self.board.eraser:
             tool = "橡皮擦"
             color_part = ""                      # 橡皮擦模式下颜色无意义，省略
+        elif self.board.is_shape_mode():
+            tool = "矩形" if self.board.shape_mode == "rect" else "椭圆"
+            color_part = " | 颜色 " + self._active_color
         elif self.board.highlighter:
             tool = "荧光笔"
             color_part = " | 颜色 " + self._active_color
@@ -287,6 +299,8 @@ class MainWindow(QMainWindow):
         add("H", lambda: self._toggle_highlighter(not self.board.highlighter))  # 荧光笔开关
         add("L", lambda: self._toggle_laser(not self.board.is_laser_mode()))  # 激光笔开关
         add("B", self._cycle_background)                 # 背景主题循环切换
+        add("R", lambda: self._toggle_rect(not self._rect_act.isChecked()))  # 矩形工具
+        add("O", lambda: self._toggle_ellipse(not self._ellipse_act.isChecked()))  # 椭圆工具
 
     # -- 状态联动 --
     def _refresh_color_buttons(self):
@@ -375,6 +389,7 @@ class MainWindow(QMainWindow):
         # 据此同步两个工具栏勾选态。
         self._eraser_act.setChecked(False)
         self._hl_act.setChecked(self.board.highlighter)
+        self._sync_shape_buttons()
         self._refresh_color_buttons()
         self._update_status()
 
@@ -391,6 +406,7 @@ class MainWindow(QMainWindow):
         # 视图层开启橡皮擦会退出激光笔，工具栏勾选态据此同步，避免「按钮仍勾选
         # 激光笔、实际已退出」的新不一致（与 _toggle_laser 的同步口径一致）。
         self._laser_act.setChecked(self.board.is_laser_mode())
+        self._sync_shape_buttons()
         # 橡皮擦激活时取消颜色高亮，关闭时恢复
         self._refresh_color_buttons()
         self._update_status()
@@ -402,6 +418,7 @@ class MainWindow(QMainWindow):
         self._eraser_act.setChecked(self.board.eraser)
         # 视图层开启荧光笔会退出激光笔，同步工具栏激光按钮勾选态。
         self._laser_act.setChecked(self.board.is_laser_mode())
+        self._sync_shape_buttons()
         self._refresh_color_buttons()
         self._update_status()
 
@@ -415,6 +432,7 @@ class MainWindow(QMainWindow):
         """开启/关闭自然笔（速度感知变宽），并同步工具栏勾选态与状态栏。"""
         self.board.set_variable_width(checked)
         self._natural_act.setChecked(self.board.variable_width)
+        self._sync_shape_buttons()
         self._update_status()
 
     def _toggle_laser(self, checked):
@@ -430,8 +448,36 @@ class MainWindow(QMainWindow):
         self._laser_act.setChecked(self.board.is_laser_mode())
         self._eraser_act.setChecked(self.board.eraser)
         self._hl_act.setChecked(self.board.highlighter)
+        self._sync_shape_buttons()
         self._refresh_color_buttons()
         self._update_status()
+
+    # -- 几何形状工具 --
+    def _sync_shape_buttons(self):
+        """让矩形/椭圆按钮勾态与视图 shape_mode 一致，并与其它工具按钮互斥自洽。"""
+        self._rect_act.setChecked(self.board.shape_mode == "rect")
+        self._ellipse_act.setChecked(self.board.shape_mode == "ellipse")
+
+    def _apply_shape_mode(self, mode):
+        """切换到指定形状模式（或 mode=None 退出），统一同步所有工具按钮勾态。"""
+        self.board.set_shape_mode(mode)
+        # 视图层开启形状会退出橡皮擦/荧光笔/激光笔/自然笔，同步全部相关按钮
+        self._rect_act.setChecked(self.board.shape_mode == "rect")
+        self._ellipse_act.setChecked(self.board.shape_mode == "ellipse")
+        self._eraser_act.setChecked(self.board.eraser)
+        self._hl_act.setChecked(self.board.highlighter)
+        self._laser_act.setChecked(self.board.is_laser_mode())
+        self._natural_act.setChecked(self.board.variable_width)
+        self._refresh_color_buttons()
+        self._update_status()
+
+    def _toggle_rect(self, checked):
+        """矩形工具开关：勾选进入矩形模式，取消则回到自由书写。"""
+        self._apply_shape_mode("rect" if checked else None)
+
+    def _toggle_ellipse(self, checked):
+        """椭圆工具开关：勾选进入椭圆模式，取消则回到自由书写。"""
+        self._apply_shape_mode("ellipse" if checked else None)
 
     def _clear(self):
         self.board.scene().clear_all()
