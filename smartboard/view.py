@@ -16,6 +16,7 @@ from .whiteboard import (
     simplify_with_meta,
     compute_half_widths,
     build_variable_width_path,
+    constrain_square_endpoint,
     SHAPE_RECT,
     SHAPE_ELLIPSE,
     SUPPORTED_SHAPES,
@@ -83,6 +84,9 @@ class WhiteboardView(QGraphicsView):
         self.shape_mode = None       # None / "rect" / "ellipse"
         self._shape_start = None     # 形状起点（场景坐标），仅形状笔使用
         self._shape_line = False     # 当前笔是否为几何形状笔（落笔瞬间锁定）
+        # 形状笔的 Shift 等比例约束（正方形 / 正圆）：仅记录落笔瞬间是否按住 Shift，
+        # 中途松开/按下不改变当前笔，与既有 Shift 直线约束口径一致、行为可预期。
+        self._shape_square = False
 
         # 画布漫游：滚轮以光标为锚缩放、中键拖拽平移（教学时放大细节 / 漫游大图）。
         # 这些只作用于「视图变换」，不改动场景数据、笔迹、预览环与导出，因此
@@ -377,9 +381,15 @@ class WhiteboardView(QGraphicsView):
             self._drawing = True
             pos = self.mapToScene(event.pos())
             # 几何形状优先：若处于形状模式，锁定起点、整笔为两点规整形状。
-            # 与 Shift 直线互斥（形状模式下忽略 Shift），保证语义唯一、可预期。
+            # 与 Shift 直线互斥（形状模式下 Shift 触发等比例约束而非直线），
+            # 保证语义唯一、可预期。
             self._shape_line = self.shape_mode is not None
             self._shape_start = QPointF(pos) if self._shape_line else None
+            # Shift + 形状：等比例约束（矩形→正方形，椭圆→正圆），落笔瞬间锁定。
+            # 与 Shift 直线互斥（形状优先），不按 Shift 时形状行为完全不变。
+            self._shape_square = (
+                bool(event.modifiers() & Qt.ShiftModifier) and self._shape_line
+            )
             # Shift 直线约束：仅在落笔瞬间持有 Shift 时启用，锁定起点。
             # 后续移动只更新终点，保证整笔是一条规整直线（画坐标轴/几何图形）。
             self._shift_line = (
@@ -412,7 +422,12 @@ class WhiteboardView(QGraphicsView):
             if self._shape_line:
                 # 几何形状：笔迹始终只有「起点 + 当前点」两点，沿途轨迹忽略；
                 # 预览与提交同源（to_path 依据 shape 字段构造规整形状）。
-                self._current.points = [QPointF(self._shape_start), pos]
+                # 落笔瞬间按住 Shift 时，把终点约束为正方形/正圆对角点（所见即所得）；
+                # 不按 Shift 时终点原样，既有自由矩形/椭圆行为零回归。
+                end = pos
+                if self._shape_square:
+                    end = constrain_square_endpoint(self._shape_start, pos)
+                self._current.points = [QPointF(self._shape_start), end]
                 self._current._times = [self._current._times[0], event.timestamp()]
                 self._update_preview()
             elif self._shift_line:

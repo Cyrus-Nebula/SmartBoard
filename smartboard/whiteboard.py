@@ -169,6 +169,30 @@ def build_shape_path(shape, p0, p1):
     return path
 
 
+def constrain_square_endpoint(start, current):
+    """把 current 约束为「以 start 为一角、边长取拖动较大分量」的正方形对角点。
+
+    用途：矩形 / 椭圆工具配合 Shift 时，画正方形 / 正圆（等比例图形刚需）。
+    - 令 dx=current.x-start.x、dy=current.y-start.y，取 side=max(|dx|,|dy|)；
+    - 返回 start + (sign(dx)*side, sign(dy)*side)，保持拖动方向（哪个方向拖得远
+      就以它为边长，另一分量补齐到等长），故任意拖动方向都得到规整正方形；
+    - 起终点重合（side==0）时原样返回 current，避免方向符号不确定；
+    - 纯函数、无副作用，仅标准库数学运算 + QPointF（PySide6 6.2.4 / Python 3.7 兼容），
+      便于单元验证「等边、方向无关、四象限、零长度兜底」。
+
+    注意本函数只调整「终点坐标」，不涉及 shape 字段（仍是 rect/ellipse），
+    因此对序列化、撤销、PNG/SVG 导出完全零侵入；仅在视图层按 Shift 拖拽时调用。
+    """
+    dx = current.x() - start.x()
+    dy = current.y() - start.y()
+    side = max(abs(dx), abs(dy))
+    if side <= 0.0:
+        return QPointF(current)
+    sign_x = 1.0 if dx >= 0 else -1.0
+    sign_y = 1.0 if dy >= 0 else -1.0
+    return QPointF(start.x() + sign_x * side, start.y() + sign_y * side)
+
+
 # ---------------------------------------------------------------------------
 # 自然笔（速度感知变宽）：让笔迹随书写速度变化粗细，模拟真实钢笔/毛笔手感。
 # 设计要点（兼容 Python 3.7 / PySide6 6.2.4，纯标准库 + Qt 公共 API）：
