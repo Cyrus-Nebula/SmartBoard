@@ -21,6 +21,7 @@ from .whiteboard import (
     SHAPE_ELLIPSE,
     SUPPORTED_SHAPES,
     SIMPLIFY_EPSILON,
+    clamp_export_size,
 )
 from .pen_cursor import PenCursorOverlay, ERASER_RING_COLOR
 from .laser import LaserPointerOverlay
@@ -671,7 +672,7 @@ class WhiteboardView(QGraphicsView):
             return QRectF(-100.0, -100.0, 200.0, 200.0)
         return rect.adjusted(-padding, -padding, padding, padding)
 
-    def export_image(self, path, fmt="PNG", scale=1.0):
+    def export_image(self, path, fmt="PNG", scale=1.0, max_dimension=None):
         """将当前白板渲染为图片并保存到 path，返回是否保存成功。
 
         设计要点（均只使用 PySide6 6.2.4 已具备的 QPixmap/QPainter/Scene.render）：
@@ -685,6 +686,11 @@ class WhiteboardView(QGraphicsView):
         高分辨率重绘」——边缘更平滑、非常适合投影大屏 / 课件 / 打印，而非把低
         分辨率位图简单拉伸。scale 只影响导出像素尺寸，不触碰场景笔迹、平移缩放、
         序列化与界面，对既有功能零侵入；非法值（<=0 / 非数值）安全回退为 1.0。
+
+        max_dimension：导出最长边像素上限（None 时用模块常量 MAX_EXPORT_DIMENSION）。
+        板书范围很大时，2×/3× 高清导出可能分配上百 MB 的 QPixmap 导致 OOM；
+        超过上限时按统一比例等比缩小，保持宽高比、不崩溃。常规尺寸（远小于
+        上限）逐像素零回归。只影响导出图片分辨率，不触碰场景数据与序列化。
         """
         try:
             scale = float(scale)
@@ -695,6 +701,9 @@ class WhiteboardView(QGraphicsView):
         rect = self.content_rect()
         width = max(1, int(math.ceil(rect.width() * scale)))
         height = max(1, int(math.ceil(rect.height() * scale)))
+        # 尺寸安全上限：超大板书等比限幅，防止分配超大 QPixmap 导致 OOM 崩溃。
+        # 常规尺寸不受影响（clamp_export_size 内部原样返回）。
+        width, height = clamp_export_size(width, height, max_dimension)
 
         pixmap = QPixmap(width, height)
         bg = self.scene().backgroundBrush().color()

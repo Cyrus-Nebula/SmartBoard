@@ -35,6 +35,7 @@ python main.py
 - **撤销 / 重做 / 清空**：完整的笔迹编辑栈，工具栏按钮随场景状态自动启用/禁用。**「清空」（Ctrl+L）现已可一键撤销（Ctrl+Z）**——课堂误按清空不再永久抹掉板书，Ctrl+Z 整批还原；恢复后保留各笔迹层叠顺序，可继续在其之上书写。
 - **保存 / 载入 / 导出图片**：白板以 JSON 格式序列化，便于分发与二次处理；并可将当前白板**导出为 PNG 图片**（工具栏「导出图片」按钮），仅截取笔迹内容区域（含留白），所见即所得，方便课堂分享与留存。
 - **高清导出（2×）**：工具栏「高清导出」按钮以 **2× 分辨率**重新光栅化导出 PNG。由于笔迹以矢量路径（`QGraphicsPathItem`）承载，高清图是同一路径在高分辨率下的真实重绘——边缘更平滑、细节更清晰，非常适合投影大屏、插入课件或打印板书，而非把低清位图简单拉伸。`export_image(path, fmt, scale=N)` 支持任意倍率（1.0 为原始尺寸，完全兼容旧行为；非法值安全回退 1.0），整个过程不改动场景笔迹、视图变换与序列化，零侵入。
+  - **导出尺寸安全上限（新增）**：板书内容范围很大时，2×/3× 高清导出会按原始尺寸分配 QPixmap，低配教学一体机上可能高达上百 MB 乃至 OOM 崩溃。现对导出最长边设置像素上限（默认 8192），超限时按统一比例等比缩小、保持宽高比，保证课堂总能导出一张完整图片；常规尺寸（远小于上限）逐像素零回归。`export_image(..., max_dimension=N)` 可覆盖上限。实现为纯函数 `clamp_export_size`（仅标准库 math，兼容 Python 3.7），有独立单测覆盖边界与非法值兜底。
 - **SVG 矢量导出（新增）**：工具栏「导出 SVG」按钮将当前白板导出为 **SVG 矢量图**。笔迹本质是矢量路径（`QPainterPath`），SVG 直接复用同一路径，与屏幕所见、PNG 导出同源——**无限缩放不失真、体积小、可插入课件/论文/网页或二次编辑**，弥补位图导出放大后模糊的短板。橡皮擦按绘制顺序以背景色覆盖、荧光笔以半透明（`stroke-opacity`）表达、自然笔变宽笔迹以填充轮廓表达，`viewBox` 取可见板书边界并含留白；空板回退默认画布。实现为纯逻辑模块 `svg_export.py`（仅标准库 + Qt 公共 API，兼容 Python 3.7），只读取场景数据、不改动书写/撤销/序列化与 PNG 导出，零侵入。
 - **荧光笔/橡皮光标环样式一致性修复**：从橡皮擦切到荧光笔再回到画笔后，画笔预览环现在会正确恢复为「实心画笔环」（颜色、直径同步当前画笔），不再残留橡皮的红色虚线样式，避免误导落点与笔宽预判。
 - **载入原子性保护**：载入白板文件时先完整解析并校验全部笔迹，**全部通过后才替换场景内容**。若文件损坏或任一笔迹格式非法，整体载入失败并给出明确提示，且**不会清空正在编辑的当前白板**——杜绝「误载损坏文件导致课堂板书被抹掉且无法撤销恢复」的数据丢失风险（载入前请记得先 `Ctrl+S` 备份）。
@@ -101,6 +102,7 @@ QT_QPA_PLATFORM=offscreen python3 tests/test_background_theme.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_shift_line.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_shape_tools.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_shape_square.py
+QT_QPA_PLATFORM=offscreen python3 tests/test_export_size_limit.py
 ```
 
 一键运行全部测试：
@@ -116,7 +118,7 @@ main.py                  启动入口
 smartboard/
   app.py                 应用入口（QApplication + MainWindow）
   main_window.py         主窗口与工具栏（状态联动 + AI 答疑入口）
-  view.py                白板视图（鼠标交互 + 实时预览 + 图片导出 + 自然笔速度采样）
+  view.py                白板视图（鼠标交互 + 实时预览 + 图片导出（含尺寸安全上限）+ 自然笔速度采样）
   whiteboard.py          核心：Stroke 数据模型、WhiteboardScene、路径平滑、几何形状构造(build_shape_path)、速度感知变宽、背景主题（含橡皮重着色与持久化）
   ai_link.py             AI 教学联动（可插拔：本地答疑 / 真实可用的远程后端，标准库 urllib + 优雅降级）
   autosave.py            草稿自动保存与崩溃恢复（纯逻辑：原子落盘/读取/清理/容错，兼容 Python 3.7）
@@ -136,6 +138,7 @@ tests/test_background_theme.py 背景主题切换测试（18 项：默认白色�
 tests/test_shift_line.py  Shift 直线约束测试（16 项：45° 角度吸附几何验证——水平/垂直/正斜线/长度保持/零长度兜底/关闭吸附；端到端——Shift 落笔为两点直线、忽略弯折轨迹、水平吸附、不按 Shift 自由书写零回归、与荧光笔/橡皮/自然笔组合、撤销重做与序列化往返、激光笔模式不落笔）
 tests/test_shape_tools.py  几何形状工具测试（23 项：build_shape_path 矩形/椭圆/方向无关/非法值兜底、shape 字段序列化往返与老文件兼容、端到端两点形状笔与轨迹忽略、与 Shift/橡皮/荧光/激光/自然笔双向互斥、撤销重做、PNG/SVG 导出零侵入、主窗口按钮/状态栏联动）
 tests/test_shape_square.py 形状工具 Shift 等比例约束测试（15 项：constrain_square_endpoint 等边/四象限/方向无关/零长度兜底/无副作用、端到端矩形→正方形与椭圆→正圆、落笔瞬间锁定修饰键、不按 Shift 零回归、激光互斥、序列化往返/撤销重做/PNG+SVG 导出零侵入）
+tests/test_export_size_limit.py 导出尺寸安全上限测试（14 项：clamp_export_size 常规零回归/恰好等于上限/横竖图等比限幅/双边超限/自定义上限/非法入参兜底/至少 1px/纯函数确定性；view.export_image 默认零回归、集成限幅、放大后限幅；主窗口导出入口完好）
 ```
 
-全量 headless 测试共 **303 项**全部通过（`QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q`）。退出阶段偶发的 `bool_dealloc` 为当前 offscreen + C 扩展环境的已知终析告警，不影响测试结果（进程退出码 0）。
+全量 headless 测试共 **317 项**全部通过（`QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q`）。退出阶段偶发的 `bool_dealloc` 为当前 offscreen + C 扩展环境的已知终析告警，不影响测试结果（进程退出码 0）。

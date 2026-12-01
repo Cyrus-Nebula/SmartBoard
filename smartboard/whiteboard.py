@@ -31,6 +31,50 @@ def build_polyline(points):
 # 视觉上与原笔迹几乎无差别，但能显著减少存储点数与渲染/载入开销。
 SIMPLIFY_EPSILON = 1.5
 
+# PNG 导出的最长边上限（像素）。整板高清导出（2×/3×）时，若板书内容范围很大，
+# 按原始尺寸分配 QPixmap 可达上百 MB，低配教学一体机上易 OOM 崩溃。超过该上限
+# 时按统一比例缩小到最长边 = 上限，保证课堂总能拿到一张完整图片；常规尺寸
+# （远小于上限）完全不受影响，逐像素零回归。
+MAX_EXPORT_DIMENSION = 8192
+
+
+def clamp_export_size(width, height, max_dimension=MAX_EXPORT_DIMENSION):
+    """把导出像素尺寸按「最长边」等比限制在 max_dimension 内（纯函数）。
+
+    - 常规尺寸（两边都不超过上限）原样返回，与旧行为逐像素一致（零回归）；
+    - 超限时按统一比例缩小，保持宽高比，最长边恰为上限，避免 OOM；
+    - 宽高至少为 1；非法入参（None / 非数值 / NaN / inf / 非正数）安全兜底为
+      (1, 1)，非法 max_dimension 回退到默认常量；
+    - 仅用标准库 math，兼容 Python 3.7，便于独立单测。
+    """
+    try:
+        w = float(width)
+        h = float(height)
+    except (TypeError, ValueError):
+        return (1, 1)
+    if (w <= 0.0 or h <= 0.0 or math.isnan(w) or math.isnan(h)
+            or math.isinf(w) or math.isinf(h)):
+        return (1, 1)
+    try:
+        m = float(max_dimension)
+    except (TypeError, ValueError):
+        m = float(MAX_EXPORT_DIMENSION)
+    if m <= 0.0 or math.isnan(m) or math.isinf(m):
+        m = float(MAX_EXPORT_DIMENSION)
+
+    scale = 1.0
+    longest = max(w, h)
+    if longest > m:
+        scale = m / longest
+    out_w = max(1, int(math.floor(w * scale)))
+    out_h = max(1, int(math.floor(h * scale)))
+    # floor 结果理论上不会超过上限，这里再夹一次以防浮点边界误差
+    if out_w > int(m):
+        out_w = int(m)
+    if out_h > int(m):
+        out_h = int(m)
+    return (out_w, out_h)
+
 # 荧光笔（高亮笔）的渲染不透明度：半透明叠加，强调关键内容而不遮挡其下文字。
 # 取值 0~1，越小越透明。仅作用于荧光笔笔迹，对普通笔迹/橡皮擦/序列化零侵入。
 HL_ALPHA = 0.4
