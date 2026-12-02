@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import urllib.error
 import urllib.request
@@ -32,19 +33,28 @@ def board_dict_to_text(board):
     stats = analyze_board(board)
     if stats["total"] == 0:
         return "(空白白板)"
+    shape_part = (
+        "，几何图形 %d 个" % stats["shapes"] if stats.get("shapes") else ""
+    )
     lines = [
         "白板概览：共 {total} 条内容（笔迹 {normal} 条"
-        "{erase}），使用 {ncolor} 种颜色。".format(
+        "{erase}），使用 {ncolor} 种颜色{shape_part}。".format(
             total=stats["total"],
             normal=stats["normal"],
             erase=("，橡皮修正 %d 次" % stats["eraser"]) if stats["eraser"] else "",
             ncolor=len(stats["colors"]),
+            shape_part=shape_part,
         )
     ]
     for idx, s in enumerate(strokes, start=1):
         if not isinstance(s, dict):
             continue
-        kind = "橡皮擦" if s.get("eraser") else "笔迹"
+        # 几何形状笔迹只存两个对角点：标注形状类型并说明口径，避免 AI 把
+        # 对角点误读为「只画了一条短线」。无 shape 字段时格式与旧版逐字一致。
+        shape_label = {
+            _SHAPE_RECT: "矩形", _SHAPE_ELLIPSE: "椭圆",
+        }.get(s.get("shape"))
+        kind = shape_label or ("橡皮擦" if s.get("eraser") else "笔迹")
         pts = s.get("points", []) or []
         # 仅采样首尾若干点，避免超长快照淹没关键信息
         if len(pts) > 5:
@@ -52,8 +62,14 @@ def board_dict_to_text(board):
         else:
             sample = pts
         pts_text = ", ".join(_fmt_point(p) for p in sample)
-        lines.append("第{}条{} 颜色{} 线宽{} 采样点: {}".format(
-            idx, kind, s.get("color", "?"), s.get("width", "?"), pts_text))
+        if shape_label:
+            lines.append(
+                "第{}条{}（两点为对角点，按形状周长计入板书量） 颜色{} 线宽{} 对角点: {}"
+                .format(idx, kind, s.get("color", "?"), s.get("width", "?"), pts_text)
+            )
+        else:
+            lines.append("第{}条{} 颜色{} 线宽{} 采样点: {}".format(
+                idx, kind, s.get("color", "?"), s.get("width", "?"), pts_text))
     return "\n".join(lines)
 
 
@@ -76,6 +92,70 @@ def _stroke_points(s):
             except (TypeError, ValueError):
                 continue
     return out
+
+
+# 几何形状笔迹的 shape 取值（与 whiteboard.SUPPORTED_SHAPES 保持一致）。
+# 此处只用字符串字面量，刻意不 import whiteboard，保持本模块「无 GUI 依赖」特性。
+_SHAPE_RECT = "rect"
+_SHAPE_ELLIPSE = "ellipse"
+
+
+def _polyline_length(points):
+    """采样点折线总长（场景坐标 px），容错跳过脏点。
+
+    与 _stroke_points 的容错口径完全一致（非二元组 / 无法转 float 的点跳过）。
+    """
+    total = 0.0
+    prev = None
+    for p in (points or []):
+        if not (isinstance(p, (list, tuple)) and len(p) >= 2):
+            continue
+        try:
+            cur = (float(p[0]), float(p[1]))
+        except (TypeError, ValueError):
+            continue
+        if prev is not None:
+            dx, dy = cur[0] - prev[0], cur[1] - prev[1]
+            total += (dx * dx + dy * dy) ** 0.5
+        prev = cur
+    return total
+
+
+def shape_stroke_length(shape, points):
+    """计算几何形状笔迹的「真实墨迹长度」（周长），用于量化板书量。
+
+    几何形状笔迹在白板 JSON 中只保存「起点 + 终点」两个对角点（见
+    Stroke.to_dict）。若沿用普通折线长度，一个 100×100 的正方形只会算成对角线
+    约 141px，而其实际板书量（周长）是 400px——这会让 AI 把画满示意图的板书
+    误判为「内容偏少」，给出相反的建议。本函数按形状语义还原其周长：
+
+    - rect：周长 = 2 × (宽 + 高)；
+    - ellipse：Ramanujan 椭圆周长近似 π[3(a+b) − √((3a+b)(a+3b))]，
+      a/b 为半轴；当 a == b（正圆）时精确退化为 2πr；
+    - shape 非法或点数不足 2：回退为普通折线长度（与旧行为完全一致）；
+    - 退化形状（宽或高为 0）公式自然给出约 2 × 长边，符合压扁闭合轮廓的语义。
+    纯标准库、无 GUI 依赖，兼容 Python 3.7，便于独立单测。
+    """
+    if shape not in (_SHAPE_RECT, _SHAPE_ELLIPSE):
+        return _polyline_length(points)
+    pts = []
+    for p in (points or []):
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            try:
+                pts.append((float(p[0]), float(p[1])))
+            except (TypeError, ValueError):
+                continue
+    if len(pts) < 2:
+        return 0.0
+    x0, y0 = pts[0]
+    x1, y1 = pts[-1]
+    w, h = abs(x1 - x0), abs(y1 - y0)
+    if shape == _SHAPE_RECT:
+        return 2.0 * (w + h)
+    a, b = w / 2.0, h / 2.0
+    return max(0.0, math.pi * (
+        3.0 * (a + b) - math.sqrt((3.0 * a + b) * (a + 3.0 * b))
+    ))
 
 
 def _normalize_color(c):
@@ -102,7 +182,9 @@ def analyze_board(board):
       - highlighted：荧光笔（高亮）笔迹数（仅统计非橡皮笔迹）；
       - colors：{归一 hex: 出现次数}（仅统计普通笔迹，便于识别教师配色习惯）；
       - dominant_color：出现最多的颜色（无笔迹时为 None）；
-      - ink_length：所有非橡皮笔迹的采样点折线总长（场景坐标 px），量化「板书量」；
+      - ink_length：所有非橡皮笔迹的墨迹总长（场景坐标 px），量化「板书量」；
+        几何形状笔迹按形状周长计算（见 shape_stroke_length），不再误算为对角线；
+      - shapes：几何形状笔迹条数（rect / ellipse）；shape_breakdown：各形状分布；
       - bbox：所有非橡皮笔迹的包围盒 {"x","y","w","h"}（无笔迹时为 None），反映版面布局；
       - empty：是否空白白板。
     这些量化指标让本地答疑能给出「板书偏少 / 建议用荧光笔突出重点」等可执行的板面建议，
@@ -112,6 +194,8 @@ def analyze_board(board):
     total = normal = eraser = highlighted = 0
     colors = {}
     ink_length = 0.0
+    shapes = 0
+    shape_breakdown = {}
     min_x = min_y = None
     max_x = max_y = None
     if isinstance(board, dict):
@@ -132,10 +216,14 @@ def analyze_board(board):
             # 仅统计「非橡皮」笔迹的板书量与版面（橡皮是修正动作，不应计入有效板书面积）
             if not is_eraser:
                 pts = _stroke_points(s)
-                for i in range(1, len(pts)):
-                    dx = pts[i][0] - pts[i - 1][0]
-                    dy = pts[i][1] - pts[i - 1][1]
-                    ink_length += (dx * dx + dy * dy) ** 0.5
+                shape = s.get("shape")
+                if shape in (_SHAPE_RECT, _SHAPE_ELLIPSE):
+                    # 几何形状按真实周长计入板书量，避免把示意图误判为「内容偏少」
+                    shapes += 1
+                    shape_breakdown[shape] = shape_breakdown.get(shape, 0) + 1
+                    ink_length += shape_stroke_length(shape, s.get("points"))
+                else:
+                    ink_length += _polyline_length(pts)
                 for x, y in pts:
                     if min_x is None or x < min_x:
                         min_x = x
@@ -158,6 +246,8 @@ def analyze_board(board):
         "colors": colors,
         "dominant_color": dominant,
         "ink_length": ink_length,
+        "shapes": shapes,
+        "shape_breakdown": shape_breakdown,
         "bbox": bbox,
         "empty": total == 0,
     }
@@ -202,7 +292,8 @@ class AITeacher:
             stats = {
                 "total": total, "normal": total, "eraser": 0, "highlighted": 0,
                 "colors": {}, "dominant_color": None,
-                "ink_length": 0.0, "bbox": None, "empty": total == 0,
+                "ink_length": 0.0, "shapes": 0, "shape_breakdown": {},
+                "bbox": None, "empty": total == 0,
             }
         if stats.get("empty"):
             return ("[本地教学助手] 收到问题：{q}\n"
@@ -252,12 +343,18 @@ class AITeacher:
         eraser = stats.get("eraser", 0)
         ink = stats.get("ink_length", 0.0)
         colors = stats.get("colors", {}) or {}
+        shapes = stats.get("shapes", 0)
 
         # 板书量偏少：单/双笔且总书写路径过短（经验阈值 600 场景 px，约一两条短线的量），
-        # 提示教师补充关键步骤与图示，避免学生跟不上节奏。
-        if normal <= 2 and ink < 600.0:
+        # 提示教师补充关键步骤与图示。若板上已有几何图形（示意图），则不再说
+        # 「补充图示」——那会与教师刚画的内容相反——改为引导在图旁标注步骤。
+        if normal <= 2 and ink < 600.0 and shapes == 0:
             suggestions.append(
                 "板面内容偏少，建议补充关键步骤与图示，便于学生跟上节奏")
+        if shapes >= 1:
+            suggestions.append(
+                "板面含 %d 个几何图形，建议在图旁标注关键步骤与公式，讲清图形含义"
+                % shapes)
         # 已有一定内容但尚未使用高亮：关键结论易被淹没，建议用荧光笔突出重点。
         if highlighted == 0 and normal >= 3:
             suggestions.append(

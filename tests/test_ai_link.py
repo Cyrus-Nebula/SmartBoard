@@ -3,6 +3,7 @@
 运行：QT_QPA_PLATFORM=offscreen python3 tests/test_ai_link.py
 """
 
+import math
 import os
 import sys
 import unittest
@@ -16,7 +17,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from smartboard.whiteboard import WhiteboardScene, Stroke  # noqa: E402
 from smartboard.ai_link import (  # noqa: E402
-    AITeacher, board_dict_to_text, analyze_board,
+    AITeacher, board_dict_to_text, analyze_board, shape_stroke_length,
 )
 
 _QAPP = QApplication.instance() or QApplication([])
@@ -358,6 +359,109 @@ class TestBoardSuggestions(unittest.TestCase):
         ans = self._ask(board)
         self.assertIn("橡皮修正", ans)
         self.assertIn("易错点", ans)
+
+
+class TestShapeBoardStats(unittest.TestCase):
+    """几何形状笔迹的板书量统计与快照表达（AI 联动 × 形状工具交叉修复）。
+
+    形状笔迹只存两个对角点，旧实现按折线算长度、快照不提 shape 字段，
+    导致画满示意图的板书被 AI 误判为「内容偏少」。本组用例纯标准库逻辑，
+    无需 GUI 交互即可验证修复效果与旧行为零回归。
+    """
+
+    def test_shape_length_rect(self):
+        self.assertAlmostEqual(
+            shape_stroke_length("rect", [[0, 0], [100, 100]]), 400.0)
+        self.assertAlmostEqual(
+            shape_stroke_length("rect", [[5, 5], [35, 45]]), 140.0)
+        # 退化：压扁为竖线，闭合轮廓来回约 2×长边
+        self.assertAlmostEqual(
+            shape_stroke_length("rect", [[0, 0], [0, 100]]), 200.0)
+
+    def test_shape_length_ellipse(self):
+        # 正圆：Ramanujan 近似精确退化为 2πr（直径 100 → 100π）
+        self.assertAlmostEqual(
+            shape_stroke_length("ellipse", [[0, 0], [100, 100]]),
+            100.0 * math.pi, places=4)
+        ellipse = shape_stroke_length("ellipse", [[0, 0], [30, 40]])
+        self.assertGreater(ellipse, 50.0)   # 大于对角点折线长度
+        self.assertLess(ellipse, 140.0)     # 小于外接矩形周长
+
+    def test_shape_length_invalid_falls_back(self):
+        # 非法 shape / 点数不足：回退旧折线口径，与 analyze_board 原行为一致
+        pts = [[0, 0], [3, 0], [3, 4]]
+        self.assertAlmostEqual(shape_stroke_length("triangle", pts), 7.0)
+        self.assertAlmostEqual(shape_stroke_length("rect", [[1, 2]]), 0.0)
+        self.assertAlmostEqual(shape_stroke_length("rect", []), 0.0)
+
+    def test_analyze_board_counts_shapes_and_perimeter(self):
+        board = {"strokes": [
+            {"color": "#1A1A1A", "width": 4, "shape": "rect",
+             "points": [[0, 0], [100, 100]]},
+            {"color": "#1E88E5", "width": 4, "shape": "ellipse",
+             "points": [[200, 0], [300, 100]]},
+        ]}
+        s = analyze_board(board)
+        self.assertEqual(s["shapes"], 2)
+        self.assertEqual(s["shape_breakdown"], {"rect": 1, "ellipse": 1})
+        # 400 + 100π ≈ 714.16，而非两条对角线之和 ≈ 282.84
+        self.assertAlmostEqual(s["ink_length"], 400.0 + 100.0 * math.pi, places=4)
+        # bbox 仍由对角点给出，覆盖两个图形
+        self.assertEqual(s["bbox"], {"x": 0.0, "y": 0.0, "w": 300.0, "h": 100.0})
+        self.assertEqual(s["normal"], 2)
+
+    def test_eraser_shape_not_counted(self):
+        board = {"strokes": [
+            {"color": "#000", "shape": "rect", "eraser": True,
+             "points": [[0, 0], [100, 100]]},
+        ]}
+        s = analyze_board(board)
+        self.assertEqual(s["shapes"], 0)
+        self.assertEqual(s["ink_length"], 0.0)
+
+    def test_snapshot_describes_shape(self):
+        board = {"strokes": [
+            {"color": "#1A1A1A", "width": 4, "shape": "rect",
+             "points": [[0, 0], [100, 100]]},
+        ]}
+        txt = board_dict_to_text(board)
+        self.assertIn("几何图形 1 个", txt)
+        self.assertIn("第1条矩形", txt)
+        self.assertIn("对角点", txt)
+
+    def test_no_shape_snapshot_unchanged(self):
+        # 无 shape 字段时文本快照格式与旧版逐字一致（零回归）
+        board = {"strokes": [
+            {"color": "#1A1A1A", "width": 4, "points": [[0, 0], [10, 10]]},
+        ]}
+        txt = board_dict_to_text(board)
+        self.assertIn("第1条笔迹 颜色#1A1A1A 线宽4 采样点: (0,0), (10,10)", txt)
+        self.assertNotIn("几何图形", txt)
+
+    def test_shape_board_no_longer_suggests_more_content(self):
+        ai = AITeacher()
+        board = {"strokes": [
+            {"color": "#1A1A1A", "width": 4, "shape": "rect",
+             "points": [[0, 0], [200, 150]]},  # 周长 700 > 600 阈值
+        ]}
+        ans = ai.ask("讲解这个图形？", board_dict_to_text(board), board=board)
+        self.assertNotIn("板面内容偏少", ans)
+        self.assertIn("几何图形", ans)
+
+    def test_real_scene_shape_end_to_end(self):
+        scene = WhiteboardScene()
+        scene.add_stroke(Stroke(
+            QColor("#1E88E5"), 4,
+            [QPointF(0, 0), QPointF(120, 90)], shape="rect"))
+        board = scene.to_dict()
+        s = analyze_board(board)
+        self.assertEqual(s["shapes"], 1)
+        self.assertAlmostEqual(s["ink_length"], 420.0, places=4)
+        txt = board_dict_to_text(board)
+        self.assertIn("矩形", txt)
+        ans = AITeacher().ask("讲讲这个矩形？", txt, board=board)
+        self.assertIn("几何图形", ans)
+        self.assertIn("讲讲这个矩形？", ans)
 
 
 if __name__ == "__main__":
