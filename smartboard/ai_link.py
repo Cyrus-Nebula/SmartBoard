@@ -253,6 +253,128 @@ def analyze_board(board):
     }
 
 
+# ---------------------------------------------------------------------------
+# 问题意图感知：让本地答疑不再「答非所问」
+#
+# 既有 _ask_local 只回显问题，回答内容对任何问题都一样（千篇一律的板面统计+
+# 建议），让 analyze_board 的丰富统计形同虚设。这里新增轻量关键词意图分类
+# （纯标准库、无 GUI 依赖、兼容 Python 3.7），把常见问题映射到可识别意图，
+# 再用结构化统计生成针对性回答。
+# 设计约束：
+# - 无法识别的问题返回 "general"，_ask_local 回答逐字保持既有行为（零回归）；
+# - 只增强本地答疑文本，不改 analyze_board / 远程请求 / 序列化 / 界面；
+# - 空板不生成针对性回答（由既有空板分支统一处理）。
+# ---------------------------------------------------------------------------
+
+# (意图, 关键词元组)；元组顺序即匹配优先级，越具体的意图越靠前。
+_QUESTION_INTENTS = (
+    ("summary", ("总结", "概括", "小结", "回顾", "归纳", "梳理")),
+    ("shape", ("图形", "形状", "矩形", "椭圆", "正方形", "正圆", "几何")),
+    ("highlight", ("荧光笔", "荧光", "高亮", "重点", "标注")),
+    ("color", ("颜色", "配色", "色彩", "几种色", "什么色")),
+    ("eraser", ("橡皮", "擦除", "擦掉", "修改", "纠错", "改动", "修正")),
+    ("amount", ("板书量", "写了多少", "多少字", "内容多", "篇幅")),
+    ("count", ("多少条", "几条", "几笔", "多少笔", "条数", "有多少条", "多少个笔迹")),
+)
+
+
+def classify_question(question):
+    """把自然语言问题归为已知意图之一，无法识别返回 "general"。
+
+    纯字符串匹配，忽略大小写与首尾空白；"general" 表示保持既有回答行为。
+    仅用标准库，便于独立单测（无需 GUI / Qt）。
+    """
+    if not isinstance(question, str):
+        return "general"
+    q = question.strip().lower()
+    if not q:
+        return "general"
+    for intent, keywords in _QUESTION_INTENTS:
+        for kw in keywords:
+            if kw in q:
+                return intent
+    return "general"
+
+
+def answer_for_intent(intent, stats):
+    """按意图与板面统计生成一句针对性回答；无需回答时返回 None。
+
+    stats 来自 analyze_board。返回 None 时调用方保持既有回答行为，确保老问题
+    （含无法识别的提问）逐字不变、零回归。纯逻辑、确定性、无 GUI 依赖。
+    """
+    if intent == "general" or not isinstance(stats, dict) or stats.get("empty"):
+        return None
+    total = stats.get("total", 0)
+    normal = stats.get("normal", 0)
+    eraser = stats.get("eraser", 0)
+    highlighted = stats.get("highlighted", 0)
+    shapes = stats.get("shapes", 0)
+    colors = stats.get("colors", {}) or {}
+    breakdown = stats.get("shape_breakdown", {}) or {}
+    ink = stats.get("ink_length", 0.0)
+    bbox = stats.get("bbox")
+
+    if intent == "count":
+        text = "当前白板共 %d 条内容（笔迹 %d 条" % (total, normal)
+        if eraser:
+            text += "、橡皮修正 %d 处" % eraser
+        if shapes:
+            text += "、几何图形 %d 个" % shapes
+        return text + "）。"
+
+    if intent == "color":
+        if not colors:
+            return "当前白板尚未记录颜色信息。"
+        ordered = sorted(colors.items(), key=lambda kv: (-kv[1], kv[0]))
+        detail = "、".join("%s ×%d" % (c, n) for c, n in ordered[:6])
+        dominant = stats.get("dominant_color")
+        text = "当前板面使用 %d 种颜色：%s" % (len(colors), detail)
+        if dominant:
+            text += "，其中 %s 用得最多" % dominant
+        return text + "。"
+
+    if intent == "shape":
+        if not shapes:
+            return ("当前板面没有几何图形；可用工具栏「矩形 / 椭圆」"
+                    "（快捷键 R / O）拖拽绘制规整示意图。")
+        return ("当前板面有 %d 个几何图形：矩形 %d 个、椭圆 %d 个，"
+                "讲解时可结合图形标注关键步骤与公式。"
+                % (shapes, breakdown.get("rect", 0), breakdown.get("ellipse", 0)))
+
+    if intent == "highlight":
+        if highlighted:
+            return ("当前板面有 %d 处荧光笔高亮，讲解时可优先聚焦这些重点区域。"
+                    % highlighted)
+        return ("当前板面尚未使用荧光笔高亮；可用「荧光笔」（快捷键 H）"
+                "强调关键结论与公式。")
+
+    if intent == "eraser":
+        if eraser:
+            return ("当前板面有 %d 处橡皮修正，可顺势把这些位置作为易错点讲解。"
+                    % eraser)
+        return "当前板面没有橡皮修正痕迹。"
+
+    if intent == "amount":
+        text = "当前板书墨迹总长约 %.0f 场景像素" % ink
+        if isinstance(bbox, dict):
+            text += "，版面包围盒约 %.0f × %.0f" % (
+                bbox.get("w", 0), bbox.get("h", 0))
+        return text + "。"
+
+    if intent == "summary":
+        text = "这块板书共 %d 条内容（笔迹 %d 条" % (total, normal)
+        if eraser:
+            text += "、橡皮修正 %d 处" % eraser
+        if shapes:
+            text += "、图形 %d 个" % shapes
+        text += "），使用 %d 种颜色，墨迹总长约 %.0f 场景像素" % (len(colors), ink)
+        if highlighted:
+            text += "，含 %d 处高亮" % highlighted
+        return text + "。"
+
+    return None
+
+
 class AITeacher:
     """AI 教学联动核心。
 
@@ -321,6 +443,13 @@ class AITeacher:
                   "主要配色：{color_desc}。").format(
                       q=question, total=total, normal=normal,
                       extra=extra, color_desc=color_desc)
+
+        # 问题意图感知：识别教师问的是「数量 / 配色 / 图形 / 高亮 / 橡皮 /
+        # 板书量 / 总结」中的哪一类，给出针对性回答，避免「答非所问」。
+        # 无法识别的问题 answer_for_intent 返回 None，回答逐字保持既有行为。
+        targeted = answer_for_intent(classify_question(question), stats)
+        if targeted:
+            answer += "\n\n针对你的问题：\n" + targeted
 
         # 板面感知的「可执行」教学建议：基于量化指标给出下一步动作，
         # 而非泛泛的「按步骤讲解」。仅在确有可操作点时附加，避免空话。
