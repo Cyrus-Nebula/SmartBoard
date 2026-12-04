@@ -273,8 +273,14 @@ _QUESTION_INTENTS = (
     ("highlight", ("荧光笔", "荧光", "高亮", "重点", "标注")),
     ("color", ("颜色", "配色", "色彩", "几种色", "什么色")),
     ("eraser", ("橡皮", "擦除", "擦掉", "修改", "纠错", "改动", "修正")),
-    ("amount", ("板书量", "写了多少", "多少字", "内容多", "篇幅")),
+    # 版面/布局：与 analyze_board 的 bbox 统计呼应，回答板书范围与排版建议。
+    # 关键词须避开上面更具体的意图（如「图形」「高亮」），只有纯版面提问才命中。
+    ("layout", ("版面", "布局", "排版", "版式", "位置", "分布", "占多大",
+                "多大范围", "多宽", "多高", "范围多大", "写在什么位置")),
+    # 「条数」类问题必须排在「板书量」之前：否则「写了多少条笔迹」会被
+    # amount 的「写了多少」抢先命中，答成板书长度而非条数（答非所问）。
     ("count", ("多少条", "几条", "几笔", "多少笔", "条数", "有多少条", "多少个笔迹")),
+    ("amount", ("板书量", "写了多少", "多少字", "内容多", "篇幅")),
 )
 
 
@@ -294,6 +300,47 @@ def classify_question(question):
             if kw in q:
                 return intent
     return "general"
+
+
+def layout_summary(stats):
+    """依据 analyze_board 的 bbox 给出版面布局描述与可执行建议（纯函数）。
+
+    bbox 是「所有非橡皮笔迹」的包围盒 {"x","y","w","h"}。本函数把它转成教师
+    用得上的信息：板书横向 / 纵向跨度、宽高比（是否过于狭长）、以及一条下一步
+    动作建议（如「内容偏右上角，可向中心铺开」）。仅用 bbox 与基础数学，无 GUI
+    依赖、兼容 Python 3.7、确定性，便于独立单测；不改变 analyze_board 的结构。
+
+    - stats 非空且 bbox 有效时返回一句中文描述；
+    - bbox 缺失 / 非法 / 尺寸为 0 时返回安全兜底句，绝不抛异常。
+    """
+    if not isinstance(stats, dict) or stats.get("empty"):
+        return "当前白板为空，暂无版面可分析。"
+    bbox = stats.get("bbox")
+    if not isinstance(bbox, dict):
+        return "当前白板暂无可分析的版面内容。"
+    try:
+        x = float(bbox.get("x", 0.0))
+        y = float(bbox.get("y", 0.0))
+        w = float(bbox.get("w", 0.0))
+        h = float(bbox.get("h", 0.0))
+    except (TypeError, ValueError):
+        return "当前白板暂无可分析的版面内容。"
+    if any(math.isnan(v) or math.isinf(v) for v in (x, y, w, h)):
+        return "当前白板暂无可分析的版面内容。"
+    if w <= 0.0 or h <= 0.0:
+        # 内容集中在单点（如只有一个落笔点），宽高接近 0
+        return ("板书集中在约 (%.0f, %.0f) 附近，尚未展开成版面；"
+                "建议书写或绘制更多内容后再分析布局。" % (x, y))
+    ratio = w / h
+    text = ("板书版面约 %.0f × %.0f（场景像素），横向与纵向跨度比约 %.1f∶1"
+            % (w, h, ratio))
+    if ratio >= 2.0:
+        text += "，版面偏横向铺开；讲解时注意右侧内容是否超出投影范围。"
+    elif ratio <= 0.5:
+        text += "，版面偏纵向铺开；讲解到下方时记得滚动或缩小视图。"
+    else:
+        text += "，横纵比例均衡，适合整体讲解。"
+    return text
 
 
 def answer_for_intent(intent, stats):
@@ -360,6 +407,9 @@ def answer_for_intent(intent, stats):
             text += "，版面包围盒约 %.0f × %.0f" % (
                 bbox.get("w", 0), bbox.get("h", 0))
         return text + "。"
+
+    if intent == "layout":
+        return layout_summary(stats)
 
     if intent == "summary":
         text = "这块板书共 %d 条内容（笔迹 %d 条" % (total, normal)
