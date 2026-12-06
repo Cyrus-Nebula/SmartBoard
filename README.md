@@ -23,6 +23,7 @@ python main.py
 ## 功能
 
 - **平滑书写**：采用「中点 + 二次贝塞尔」算法对手写采样点做平滑，笔迹自然圆滑。
+- **落笔预览置顶（修复）**：在已有板书上叠加书写或擦除时，实时笔迹预览不再被后画的墨迹遮住——旧实现把预览固定在 z=1，板上已有三条以上笔迹后，正在写的笔会「钻到」新笔迹下面，橡皮擦预览尤其明显（擦除区域看不到即时反馈），抬笔提交才突然跳到最上层。现由场景提供高于所有已提交笔迹的层级，预览全程所见即所得；最终层叠顺序、撤销、序列化（无 z 字段）与 PNG / SVG 导出完全不变，零侵入。有 9 项 headless 用例覆盖画笔 / 橡皮 / 荧光笔、撤销重做 / 清空恢复 / 载入及端到端鼠标流程。
 - **几何形状工具（矩形 / 椭圆，新增）**：工具栏「矩形」「椭圆」按钮（或快捷键 `R` / `O`）开启后，**按住左键从起点拖到终点**，即可一笔绘制出规整的矩形 / 椭圆——教学时画坐标轴框、几何图形、示意图标注框一气呵成，无需依赖手感。绘制过程实时预览、所见即所得（笔迹始终只有「起点 + 终点」两点，沿途弯折轨迹被忽略）；方向无关（任意对角拖动方向均得到同一规整形状）。
   - **Shift 等比例约束（正方形 / 正圆，新增）**：形状模式下**按住 `Shift` 拖拽**，即可画**正方形（矩形工具）/ 正圆（椭圆工具）**——教学画等比例示意图的刚需。约束以拖动较大的分量作为边长、自动补齐另一分量，任意方向拖动都得到规整正方形；与既有 Shift 直线一样只在**落笔瞬间**判定（中途松开/按下不影响当前笔）。不按 Shift 时自由矩形/椭圆行为完全不变，`shape` 字段、序列化、撤销与 PNG/SVG 导出零侵入，有纯函数与端到端测试覆盖。与橡皮擦 / 荧光笔 / 激光笔 / 自然笔 / Shift 直线**双向互斥**（开启形状即退出这些工具，反之亦然），语义清晰；形状以当前画笔颜色与线宽描边，并作为可选 `shape` 字段随白板文件持久化、参与 PNG / SVG 导出。**默认关闭**（自由书写），老白板文件无 `shape` 字段时行为与旧版完全一致，对既有书写、撤销、序列化与导出零侵入。实现为纯函数 `build_shape_path`（仅用 PySide6 6.2.4 公共 API），有独立单测覆盖。
 - **Shift 直线约束**：**按住 `Shift` 落笔并拖动**，笔迹被约束为从落笔点到当前位置的**规整直线**——忽略沿途弯折轨迹，并把方向吸附到 45° 整数倍（近水平→水平、近垂直→垂直、近 45°→正斜线），长度取原鼠标距离。教学时画坐标轴、几何图形、表格分割线一笔到位，无需依赖手感。该约束在**落笔瞬间**判定 `Shift`（中途松开/按下不影响当前笔），只对按住 Shift 的笔生效；**不按 Shift 时书写或与橡皮擦/荧光笔/自然笔/激光笔的组合行为完全不变**，对序列化、撤销与导出零侵入。
@@ -109,6 +110,7 @@ QT_QPA_PLATFORM=offscreen python3 tests/test_shape_square.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_export_size_limit.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_question_intent.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_layout_intent.py
+QT_QPA_PLATFORM=offscreen python3 tests/test_preview_z_order.py
 ```
 
 一键运行全部测试：
@@ -148,4 +150,4 @@ tests/test_shape_square.py 形状工具 Shift 等比例约束测试（15 项：c
 tests/test_export_size_limit.py 导出尺寸安全上限测试（14 项：clamp_export_size 常规零回归/恰好等于上限/横竖图等比限幅/双边超限/自定义上限/非法入参兜底/至少 1px/纯函数确定性；view.export_image 默认零回归、集成限幅、放大后限幅；主窗口导出入口完好）
 ```
 
-全量 headless 测试共 **317 项**全部通过（`QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q`）。退出阶段偶发的 `bool_dealloc` 为当前 offscreen + C 扩展环境的已知终析告警，不影响测试结果（进程退出码 0）。
+全量 headless 测试共 **368 项**全部通过（`QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q`）。退出阶段偶发的 `bool_dealloc` 为当前 offscreen + C 扩展环境的已知终析告警，不影响测试结果（进程退出码 0）。

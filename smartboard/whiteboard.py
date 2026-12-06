@@ -543,6 +543,18 @@ class WhiteboardScene(QGraphicsScene):
     def count(self):
         return len(self._strokes)
 
+    def next_z(self):
+        """返回「下一条笔迹 / 落笔实时预览」应使用的 z 值（高于所有已提交笔迹）。
+
+        已提交笔迹的 z 由 _z_counter 单调递增分配；逐条撤销不回退计数器，
+        撤销「清空 / 载入覆盖」时把计数器还原到快照时的 z（同样是当时最高 z + 1），
+        因此 _z_counter 恒为「当前最高 z + 1」。预览据此置顶，保证在已有板书上
+        叠加书写 / 擦除时，正在画的笔始终可见、不被后画的墨迹遮住。
+
+        纯读取、无副作用，兼容 Python 3.7 / PySide6 6.2.4。
+        """
+        return float(self._z_counter)
+
     def content_bounding_rect(self):
         """返回「可见板书」的场景包围盒：聚合所有非橡皮笔迹图元的边界。
 

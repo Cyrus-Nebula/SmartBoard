@@ -630,6 +630,11 @@ class WhiteboardView(QGraphicsView):
         if hl and not self._current.eraser:
             from .whiteboard import HL_ALPHA
             self._preview.setOpacity(HL_ALPHA)
+        # 落笔预览置顶：旧实现固定 z=1，板上已有 3 条以上笔迹时，正在书写的
+        # 预览会被后画的墨迹遮住（橡皮预览尤其明显——擦除区域看不到即时反馈）。
+        # 改用场景的 next_z()（恒高于所有已提交笔迹），与下一条笔迹最终 z 对齐；
+        # 提交前预览已从场景移除，故对最终层叠顺序、序列化与导出零侵入。
+        self._preview.setZValue(self.scene().next_z())
         self.scene().addItem(self._preview)
         self._update_preview()
 
