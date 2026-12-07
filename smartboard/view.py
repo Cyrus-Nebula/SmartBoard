@@ -33,6 +33,56 @@ from .laser import LaserPointerOverlay
 # 该约束只在「落笔瞬间持有 Shift」时生效，默认书写行为完全不变。
 SHIFT_SNAP_DEG = 45.0
 
+# 画布缩放的软边界（滚轮 / Ctrl+± 的缩放入口）。
+# 无约束的连续缩放有两类真实课堂风险：
+#   1) 放大过头——视图变换矩阵数值膨胀、坐标精度丢失，渲染异常甚至卡死；
+#   2) 缩小过头——板书缩成一个看不见的点，教师找不到内容、无法恢复。
+# 教学场景 10% ~ 800% 已覆盖「总览整块板书」到「看清单个笔画细节」的全部需求。
+# 只在「目标缩放」越过边界时才收紧本次倍率；常规缩放逐位保持旧行为（零侵入）。
+MIN_ZOOM_SCALE = 0.1
+MAX_ZOOM_SCALE = 8.0
+
+
+def clamp_zoom_factor(current_scale, factor,
+                      min_scale=MIN_ZOOM_SCALE, max_scale=MAX_ZOOM_SCALE):
+    """把一次缩放的倍率限制在合理缩放区间内（纯函数，兼容 Python 3.7）。
+
+    给定当前视图缩放 current_scale 与期望倍率 factor，返回「等效倍率」，
+    使得 ``current_scale * 返回倍率`` 落在 [min_scale, max_scale] 区间内。
+    - 目标未越界：原样返回 factor，逐位零侵入（常规缩放手感完全不变）；
+    - 目标越界：换算成把目标夹到边界的等效倍率，可继续朝区内缩放以恢复；
+    - 非法入参（None / 非数值 / NaN / inf / factor<=0 / 非法边界）安全兜底，
+      绝不抛异常；边界非法时回退到模块默认常量。
+
+    仅用标准库 math + 基础运算，无 Qt / GUI 依赖，可独立单元验证。
+    """
+    # 缩放值本身非法时无法做有意义的限制，原样返回 factor（保持旧行为）。
+    try:
+        cur = float(current_scale)
+        f = float(factor)
+    except (TypeError, ValueError):
+        return factor
+    if f <= 0.0 or math.isnan(f) or math.isinf(f):
+        return factor
+    if cur <= 0.0 or math.isnan(cur) or math.isinf(cur):
+        cur = 1.0
+    # 边界非法时回退到模块默认常量，而不是放弃限制（更健壮）。
+    try:
+        lo = float(min_scale)
+        hi = float(max_scale)
+    except (TypeError, ValueError):
+        lo, hi = MIN_ZOOM_SCALE, MAX_ZOOM_SCALE
+    if (lo <= 0.0 or hi <= lo or math.isnan(lo) or math.isnan(hi)
+            or math.isinf(lo) or math.isinf(hi)):
+        lo, hi = MIN_ZOOM_SCALE, MAX_ZOOM_SCALE
+    target = cur * f
+    clamped = max(lo, min(hi, target))
+    if clamped == target:
+        return f  # 未越界：原样返回，零侵入
+    # 越界：换算等效倍率，使 cur * effective == clamped（浮点误差再夹一次）
+    effective = clamped / cur
+    return max(lo / cur, min(hi / cur, effective))
+
 
 class WhiteboardView(QGraphicsView):
     """把鼠标轨迹实时采集为 Stroke，并在抬起时提交到场景。"""
@@ -115,6 +165,11 @@ class WhiteboardView(QGraphicsView):
         """
         if factor <= 0.0:
             return
+        # 缩放软边界：仅在目标越过 [10%, 800%] 时收紧本次倍率，防止放大到变换
+        # 矩阵失稳 / 缩小到板书变成看不见的点。常规缩放 effective == factor，
+        # 下面所有计算仍使用原倍率，逐位零侵入（锚点聚焦、光标手感完全不变）。
+        effective = clamp_zoom_factor(self.transform().m11(), factor)
+        factor = effective
         vp = self.viewport().rect()
         if anchor_view is None:
             anchor_view = vp.center()
