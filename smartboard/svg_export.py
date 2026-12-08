@@ -5,14 +5,23 @@
   所见、PNG 导出同源，可无限缩放不失真，便于插入课件 / 论文 / 网页或二次编辑；
 - 按绘制顺序输出：橡皮擦以「背景色覆盖」表达（与场景 _attach / PNG 导出语义
   一致），荧光笔以 stroke-opacity / fill-opacity 表达，变宽笔迹以填充轮廓表达；
+- 书写辅助网格与 PNG 导出（scene.render → drawBackground）同源：场景开启网格时，
+  SVG 在背景之后、笔迹之前输出同样的网格线，保证「所见即所得」三端一致；
 - 只依赖标准库 + Qt 公共 API，不依赖 GUI 事件循环，便于 headless 单元测试；
 - 只读取场景数据，不改动书写、撤销、序列化与 PNG 导出，零侵入。
 """
+
+import math
 
 from PySide6.QtCore import QRectF
 from PySide6.QtGui import QColor, QPainterPath
 
 from .whiteboard import HL_ALPHA, build_variable_width_path
+
+
+# 网格线数量的安全上限：防止非法/病态 grid_size（极小步长）在超大 rect 上生成
+# 百万级 <line> 令 SVG 爆炸。正常教学场景（grid_size>=4）远达不到，零影响。
+MAX_GRID_LINES = 4000
 
 
 def _fmt(value, precision=2):
@@ -63,6 +72,61 @@ def path_to_d(path, precision=2):
     return " ".join(parts)
 
 
+def grid_lines_svg(rect, step, color, precision=2):
+    """生成覆盖 rect 的书写辅助网格线 SVG 片段列表（纯函数，兼容 Python 3.7）。
+
+    与 WhiteboardScene.drawBackground 的网格绘制逻辑同源：
+    - 从 rect 左上角按 step 对齐取整，逐条画竖线 / 横线，直到覆盖 rect；
+    - step <= 0 / 非法值、空 rect、非法颜色时返回空列表（安全兜底，绝不抛异常）；
+    - 用 MAX_GRID_LINES 限制两个方向各自的最大线数，防止病态步长生成海量元素。
+
+    仅用标准库 math 与 _fmt，无 Qt/GUI 依赖，便于独立单测。返回的每条都是完整
+    <line/> 字符串；调用方决定是否插入文档（默认网格关闭时不调用，零回归）。
+    """
+    try:
+        step = float(step)
+    except (TypeError, ValueError):
+        return []
+    if step <= 0.0 or math.isnan(step) or math.isinf(step):
+        return []
+    if rect is None or rect.isNull() or rect.isEmpty():
+        return []
+    try:
+        c = QColor(color)
+    except (TypeError, ValueError):
+        return []
+    if not c.isValid():
+        return []
+    hex_color = c.name()
+
+    lines = []
+    left, top = rect.left(), rect.top()
+    right, bottom = rect.right(), rect.bottom()
+    # 竖线：x 从 floor(left/step)*step 起，每 step 一条
+    x = math.floor(left / step) * step
+    count = 0
+    while x <= right and count < MAX_GRID_LINES:
+        lines.append(
+            '  <line x1="%s" y1="%s" x2="%s" y2="%s" stroke="%s" stroke-width="1"/>'
+            % (_fmt(x, precision), _fmt(top, precision),
+               _fmt(x, precision), _fmt(bottom, precision), hex_color)
+        )
+        x += step
+        count += 1
+    # 横线：y 从 floor(top/step)*step 起，每 step 一条
+    y = math.floor(top / step) * step
+    count = 0
+    while y <= bottom and count < MAX_GRID_LINES:
+        lines.append(
+            '  <line x1="%s" y1="%s" x2="%s" y2="%s" stroke="%s" stroke-width="1"/>'
+            % (_fmt(left, precision), _fmt(y, precision),
+               _fmt(right, precision), _fmt(y, precision), hex_color)
+        )
+        y += step
+        count += 1
+    return lines
+
+
 def scene_to_svg(scene, background=None, padding=24.0, precision=2):
     """把场景笔迹导出为完整的 SVG 文档字符串。
 
@@ -96,6 +160,20 @@ def scene_to_svg(scene, background=None, padding=24.0, precision=2):
         % (width, height, x, y, w, h),
         '  <rect x="%s" y="%s" width="%s" height="%s" fill="%s"/>' % (x, y, w, h, bg_hex),
     ]
+
+    # 书写辅助网格：与 PNG 导出 / 屏幕所见同源——grid 在背景之后、笔迹之前绘制。
+    # 场景网格默认关闭，此时完全不插入任何元素，导出逐字节零回归。
+    # 用 getattr 容错读取（老场景对象可能没有这些属性），异常一律忽略不中断导出。
+    try:
+        grid_on = bool(getattr(scene, "is_grid_enabled", lambda: False)())
+        if grid_on:
+            grid_size = getattr(scene, "grid_size", lambda: 40.0)()
+            grid_color = getattr(scene, "_grid_color", None)
+            grid_hex = grid_color.name() if grid_color is not None else "#E6E6E6"
+            lines.extend(grid_lines_svg(rect, grid_size, grid_hex, precision))
+    except (TypeError, ValueError, AttributeError):
+        # 网格读取失败绝不影响笔迹导出，静默跳过即可
+        pass
 
     for stroke in scene._strokes:
         color = bg_hex if stroke.eraser else stroke.color.name()
