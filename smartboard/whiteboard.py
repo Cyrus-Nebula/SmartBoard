@@ -119,6 +119,45 @@ def _perp_distance(point, a, b):
     return abs(dy * point.x() - dx * point.y() + b.x() * a.y() - b.y() * a.x()) / norm
 
 
+def point_to_segment_distance(point, a, b):
+    """点 point 到线段 a→b 的**最短距离**（真正的点到线段距离，纯函数）。
+
+    与 `_perp_distance`（点到**无限长直线**的垂距）的区别：本函数把垂足的投影
+    参数 ``t = dot(point-a, b-a) / |b-a|^2`` 钳制到 [0, 1]。
+
+    - 当 t 落在 (0, 1) 内（垂足在线段上）时，结果与 `_perp_distance` **完全一致**；
+    - 当 t <= 0 或 t >= 1（垂足落在线段之外，即点位于某一端点的「外侧」）时，
+      改用点到较近端点的欧氏距离，避免用无限直线垂距低估偏差。
+
+    为什么 RDP 抽稀需要它：标准 Douglas–Peucker 度量的是点到「线段」的距离。
+    旧实现用无限直线垂距，会低估「折返 / 回锋」类笔迹中垂足落在线段外的采样点
+    偏差，使本应保留的转折关键点被误判为近共线而删除，笔迹被抹平失真（如横画
+    收笔回勾、画圈闭合处）。改用点到线段距离后，这类关键点被正确保留；而对
+    垂足在线段内的绝大多数正常笔迹，与旧结果逐点一致（零回归）。
+
+    - a == b（零长线段）时退化为点到该点的欧氏距离；
+    - 仅用标准库算术 + QPointF，无 numpy / GUI 依赖，兼容 Python 3.7；
+    - 不修改任何入参，确定性，便于独立单元验证。
+    """
+    dx = b.x() - a.x()
+    dy = b.y() - a.y()
+    norm2 = dx * dx + dy * dy
+    px = point.x() - a.x()
+    py = point.y() - a.y()
+    if norm2 <= 0.0:
+        # a 与 b 重合：线段退化为一个点
+        return (px * px + py * py) ** 0.5
+    t = (px * dx + py * dy) / norm2
+    if t <= 0.0:
+        return (px * px + py * py) ** 0.5          # 垂足在 a 外侧，最近点是 a
+    if t >= 1.0:
+        ex = point.x() - b.x()
+        ey = point.y() - b.y()
+        return (ex * ex + ey * ey) ** 0.5          # 垂足在 b 外侧，最近点是 b
+    # 垂足落在线段内：点到直线垂距，与 _perp_distance 同一表达式（零回归区间）
+    return abs(dy * point.x() - dx * point.y() + b.x() * a.y() - b.y() * a.x()) / (norm2 ** 0.5)
+
+
 def simplify_points(points, epsilon=SIMPLIFY_EPSILON):
     """用 Ramer–Douglas–Peucker 算法对采样点做抽稀，保留轮廓关键顶点。
 
@@ -139,7 +178,9 @@ def simplify_points(points, epsilon=SIMPLIFY_EPSILON):
         a, b = pts[start], pts[end]
         dmax, index = 0.0, -1
         for i in range(start + 1, end):
-            d = _perp_distance(pts[i], a, b)
+            # 用「点到线段」距离而非「点到直线」距离：折返/回锋笔迹中垂足落在
+            # 线段之外时不再低估偏差，保留本应保留的转折关键点（书写保真度）。
+            d = point_to_segment_distance(pts[i], a, b)
             if d > dmax:
                 dmax, index = d, i
         if dmax > epsilon and index != -1:
@@ -367,7 +408,9 @@ def simplify_with_meta(points, meta, epsilon=SIMPLIFY_EPSILON):
         a, b = pts[start], pts[end]
         dmax, index = 0.0, -1
         for i in range(start + 1, end):
-            d = _perp_distance(pts[i], a, b)
+            # 用「点到线段」距离而非「点到直线」距离：折返/回锋笔迹中垂足落在
+            # 线段之外时不再低估偏差，保留本应保留的转折关键点（书写保真度）。
+            d = point_to_segment_distance(pts[i], a, b)
             if d > dmax:
                 dmax, index = d, i
         if dmax > epsilon and index != -1:
