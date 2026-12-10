@@ -9,6 +9,8 @@ from .whiteboard import (
     compute_half_widths,
     simplify_points,
     simplify_with_meta,
+    remove_spikes,
+    remove_spikes_with_meta,
     HL_ALPHA,
 )
 from .svg_export import scene_to_svg, path_to_d
@@ -31,5 +33,7 @@ __all__ = [
     "compute_half_widths",
     "simplify_points",
     "simplify_with_meta",
+    "remove_spikes",
+    "remove_spikes_with_meta",
     "HL_ALPHA",
 ]

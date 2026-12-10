@@ -190,6 +190,153 @@ def simplify_points(points, epsilon=SIMPLIFY_EPSILON):
     return [p for i, p in enumerate(pts) if keep[i]]
 
 
+# ---------------------------------------------------------------------------
+# 书写尖刺过滤（isolated spike / jitter 去除）
+#
+# 课堂一体机 / 触屏在电磁干扰、手抖或拖动瞬间，偶尔会产生「单个采样点突然
+# 飞出去又立刻回来」的孤立尖刺（jitter spike）。这类点与前后邻点都相距很远，
+# 而前后邻点彼此很近——RDP 抽稀按「点到线段距离」衡量，恰恰把这种点当作最大
+# 偏差的「关键点」保留下来，于是尖刺会被写进板书、序列化并出现在导出图片里。
+#
+# 本过滤器只剔除这类「孤立单点尖刺」：用笔迹自身步长的中位数作为自适应基线
+# （无需外部阈值，缩放/快慢书写都适用），并要求「该点到前后邻点都远超基线」
+# 且「前后邻点彼此很近」两个条件同时成立。真实的急转弯 / 快速长笔不会被误删：
+#   - 急转弯：两条邻边都可能是正常步长，或两邻点彼此很远（夹角张开）；
+#   - 快速长笔：只有一个长跳，与该点相邻的另一条边仍是正常步长。
+# 由于判定用 min(两条邻边)，任一邻边正常即不触发，天然避免连锁误删相邻点。
+#
+# 纯函数、仅用标准库 + QPointF（Python 3.7 / PySide6 6.2.4 兼容），可独立单测；
+# 对干净笔迹逐点原样返回（零回归），对形状笔（2 点）/ Shift 直线（2 点）不生效。
+# ---------------------------------------------------------------------------
+
+# 尖刺判定默认参数（均可由调用方覆盖，便于针对不同硬件调参）
+SPIKE_FACTOR = 4.0    # 两条邻边都须 > 该倍数 × 本地中位步长
+SPIKE_SKIP_RATIO = 0.5  # 前后邻点间距须 <= 该比例 × 较小邻边
+SPIKE_MIN_PX = 8.0    # 绝对下限：小于该像素的特征永不剔除（防误删细节）
+
+
+def _median(values):
+    """返回数值列表的中位数；空列表返回 0.0（仅标准库，Python 3.7 兼容）。"""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def remove_spikes(points, spike_factor=SPIKE_FACTOR,
+                  skip_ratio=SPIKE_SKIP_RATIO, min_spike_px=SPIKE_MIN_PX):
+    """剔除孤立单点尖刺，返回新的 QPointF 列表（不修改入参）。
+
+    判定（对每个内部点 i，首尾点永不剔除）：
+    - d_prev = |p[i] - p[i-1]|，d_next = |p[i] - p[i+1]|，d_skip = |p[i-1] - p[i+1]|；
+    - 令 base = 中位步长（对相邻点距离取中位数，抗离群），
+      limit = max(spike_factor * base, min_spike_px)；
+    - 当 min(d_prev, d_next) > limit 且 d_skip <= skip_ratio * min(d_prev, d_next)
+      时，认为 p[i] 是一次「飞出又折返」的孤立尖刺，剔除。
+
+    参数非法（<=0 / 非数值）时回退到模块默认常量，绝不抛异常。
+    点数 <= 2、base<=0 且无绝对下限时直接返回副本，行为确定可测。
+    """
+    n = len(points)
+    if n <= 2:
+        return [QPointF(p) for p in points]
+    # 参数稳健化：非法值回退默认常量
+    try:
+        factor = float(spike_factor)
+        ratio = float(skip_ratio)
+        floor = float(min_spike_px)
+    except (TypeError, ValueError):
+        factor, ratio, floor = SPIKE_FACTOR, SPIKE_SKIP_RATIO, SPIKE_MIN_PX
+    if factor <= 0.0 or ratio < 0.0 or floor < 0.0:
+        factor, ratio, floor = SPIKE_FACTOR, SPIKE_SKIP_RATIO, SPIKE_MIN_PX
+
+    pts = [QPointF(p) for p in points]
+    steps = []
+    for i in range(1, n):
+        dx = pts[i].x() - pts[i - 1].x()
+        dy = pts[i].y() - pts[i - 1].y()
+        steps.append((dx * dx + dy * dy) ** 0.5)
+    base = _median(steps)
+    limit = max(factor * base, floor)
+
+    keep = [True] * n
+    for i in range(1, n - 1):
+        dx_prev = pts[i].x() - pts[i - 1].x()
+        dy_prev = pts[i].y() - pts[i - 1].y()
+        d_prev = (dx_prev * dx_prev + dy_prev * dy_prev) ** 0.5
+        dx_next = pts[i + 1].x() - pts[i].x()
+        dy_next = pts[i + 1].y() - pts[i].y()
+        d_next = (dx_next * dx_next + dy_next * dy_next) ** 0.5
+        d_pair = min(d_prev, d_next)
+        if d_pair <= limit:
+            continue
+        dx_skip = pts[i + 1].x() - pts[i - 1].x()
+        dy_skip = pts[i + 1].y() - pts[i - 1].y()
+        d_skip = (dx_skip * dx_skip + dy_skip * dy_skip) ** 0.5
+        if d_skip <= ratio * d_pair:
+            keep[i] = False
+    return [p for i, p in enumerate(pts) if keep[i]]
+
+
+def remove_spikes_with_meta(points, meta, spike_factor=SPIKE_FACTOR,
+                            skip_ratio=SPIKE_SKIP_RATIO, min_spike_px=SPIKE_MIN_PX):
+    """与 remove_spikes 判定完全一致，但同步剔除并行的 meta（如时间戳）。
+
+    返回 (保留点列表, 保留 meta 列表或 None)。meta 为 None 时原样返回 None；
+    meta 长度与 points 不一致时不剔除任何点（退化为副本），保证「点—meta」
+    始终一一对应。用于自然笔提交时让尖刺过滤与半宽计算共享同一组点。
+    """
+    n = len(points)
+    if meta is not None and len(meta) != n:
+        return [QPointF(p) for p in points], list(meta)
+    if n <= 2:
+        return ([QPointF(p) for p in points],
+                (list(meta) if meta is not None else None))
+
+    # 复用同一判定逻辑：先算出保留掩码，再按掩码同时过滤点与 meta。
+    try:
+        factor = float(spike_factor)
+        ratio = float(skip_ratio)
+        floor = float(min_spike_px)
+    except (TypeError, ValueError):
+        factor, ratio, floor = SPIKE_FACTOR, SPIKE_SKIP_RATIO, SPIKE_MIN_PX
+    if factor <= 0.0 or ratio < 0.0 or floor < 0.0:
+        factor, ratio, floor = SPIKE_FACTOR, SPIKE_SKIP_RATIO, SPIKE_MIN_PX
+
+    pts = [QPointF(p) for p in points]
+    steps = []
+    for i in range(1, n):
+        dx = pts[i].x() - pts[i - 1].x()
+        dy = pts[i].y() - pts[i - 1].y()
+        steps.append((dx * dx + dy * dy) ** 0.5)
+    limit = max(factor * _median(steps), floor)
+
+    keep = [True] * n
+    for i in range(1, n - 1):
+        dx_prev = pts[i].x() - pts[i - 1].x()
+        dy_prev = pts[i].y() - pts[i - 1].y()
+        d_prev = (dx_prev * dx_prev + dy_prev * dy_prev) ** 0.5
+        dx_next = pts[i + 1].x() - pts[i].x()
+        dy_next = pts[i + 1].y() - pts[i].y()
+        d_next = (dx_next * dx_next + dy_next * dy_next) ** 0.5
+        d_pair = min(d_prev, d_next)
+        if d_pair <= limit:
+            continue
+        dx_skip = pts[i + 1].x() - pts[i - 1].x()
+        dy_skip = pts[i + 1].y() - pts[i - 1].y()
+        d_skip = (dx_skip * dx_skip + dy_skip * dy_skip) ** 0.5
+        if d_skip <= ratio * d_pair:
+            keep[i] = False
+    kept_pts = [p for i, p in enumerate(pts) if keep[i]]
+    kept_meta = ([m for i, m in enumerate(meta) if keep[i]]
+                 if meta is not None else None)
+    return kept_pts, kept_meta
+
+
 def build_smooth_path(points):
     """用「中点 + 二次贝塞尔」对采样点做平滑，得到自然的书写笔迹。
 

@@ -14,6 +14,7 @@ from .whiteboard import (
     WhiteboardScene,
     simplify_points,
     simplify_with_meta,
+    remove_spikes_with_meta,
     compute_half_widths,
     build_variable_width_path,
     constrain_square_endpoint,
@@ -536,6 +537,17 @@ class WhiteboardView(QGraphicsView):
         """
         if self._current is None:
             return
+        # 书写尖刺过滤：先剔除「孤立单点飞出又折返」的抖动点（触屏/电磁干扰常见）。
+        # 放在抽稀之前，使后续 RDP 与半宽计算都基于干净点序列；时间戳同步剔除，
+        # 保证自然笔「点—半宽」一一对应。干净笔迹逐点原样返回（零回归），
+        # 形状笔/Shift 直线仅 2 点不生效。实时预览仍用原始采样，书写手感不变。
+        if len(self._current.points) >= 3:
+            pts, times = remove_spikes_with_meta(
+                self._current.points, getattr(self._current, "_times", None)
+            )
+            self._current.points = pts
+            if times is not None:
+                self._current._times = times
         widths = getattr(self._current, "_half_widths", None)
         times = getattr(self._current, "_times", None)
         if (
