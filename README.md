@@ -60,6 +60,7 @@ python main.py
   - **问题意图感知答疑（新增）**：本地答疑不再「答非所问」——识别教师提问意图（**数量 / 配色 / 几何图形 / 荧光笔高亮 / 橡皮修正 / 板书量 / 版面布局 / 总结**八类），基于 `analyze_board` 的结构化统计给出**针对性回答**：问「有多少条笔迹」精确报出条数与构成，问「用了什么颜色」列出配色分布与主色，问「总结一下」给出板书全貌。无法识别的问题（如「什么是函数？」）保持原有回答逐字不变，零回归。纯关键词分类（`classify_question`）+ 统计回答（`answer_for_intent`）均为标准库纯函数、无 GUI 依赖，兼容 Python 3.7，独立单测覆盖；只增强本地答疑文本，不触碰远程请求、书写、序列化与导出。
     - **意图优先级修复**：修正「写了多少条笔迹」被「板书量」意图的「写了多少」抢先命中、答成板书长度而非条数的误判——问条数的 `count` 关键词现优先于问篇幅的 `amount`，真正问「板书量 / 多少字 / 篇幅」的问题仍归 `amount`，零误伤。
     - **版面布局感知答疑（新增）**：`analyze_board` 早已计算 `bbox`（板书包围盒）却从未用于本地答疑，教师问「版面 / 布局 / 排版 / 写在什么位置」只能得到笼统回答。现新增 `layout` 意图，由纯函数 `layout_summary` 基于 `bbox` 汇报板书跨度、横纵比，并给出可执行建议（横向铺开注意投影范围 / 纵向铺开注意滚动 / 比例均衡适合整体讲解）；空板、非法 `bbox` 均安全兜底不抛异常。纯标准库、无 GUI 依赖、兼容 Python 3.7，独立单测覆盖；只增强本地答疑文本，对 `analyze_board`、`stats` 结构与远程请求零侵入。
+    - **笔触/线宽感知答疑（新增）**：教师问「用了多粗的笔 / 线宽是多少 / 笔触粗细 / 用了几处自然笔」此前会被判为通用问题、答非所问。现 `analyze_board` 新增 `widths`（各线宽出现条数，仅非橡皮笔迹）与 `natural_count`（速度感知变宽的自然笔条数）两个统计维度，新增纯函数 `_normalize_width` 统一归一线宽（int/float/数字字符串→正整数，非法值跳过）；`pen` 意图据此汇报「用了几种线宽、最常用线宽、是否用了自然笔」。纯标准库、无 GUI 依赖、兼容 Python 3.7；关键词与 `color`/`shape`/`layout`/`count`/`eraser` 无冲突，无法识别的问题与老白板文件（无 `half_widths`）逐字零回归，16 项独立单测覆盖。
 - **可见内容感知的「适应内容 / 导出图片」**：`适应内容`（`Ctrl+F`）与`导出图片`现在只根据**真实板书**计算内容边界，**橡皮擦笔迹不再撑大画面**。橡皮擦以背景色覆盖、本身不产生可见墨迹，旧实现把它计入 `itemsBoundingRect()` 后，教师在空白处随手一擦就会让板书被缩到角落、导出的 PNG 凭空多出大片留白。修复后边界口径与旧实现完全一致（同一套 Qt 场景包围盒），仅多一层「排除橡皮擦」过滤：无橡皮擦时结果逐像素相同，对既有书写/序列化零侵入；整板只剩橡皮擦（等同空白板）时自动回退默认画布 / 复位视图。
 - **书写辅助网格**：工具栏「网格」按钮（或快捷键 `G`）可叠加一层极淡的参考线，帮助教师保持书写水平、对齐图形与公式，尤其适合投影授课。网格画在场景背景层，因此视图与 PNG 导出均「所见即所得」地包含它；**默认关闭**，对既有书写、橡皮擦、序列化与导出管线零侵入。
 - **键盘快捷键**：为常用操作提供快捷键，书写过程中无需切换鼠标即可撤销/重做/清空/切换橡皮擦（见下方列表）。
@@ -117,6 +118,7 @@ QT_QPA_PLATFORM=offscreen python3 tests/test_preview_z_order.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_svg_grid.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_rdp_segment_distance.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_spike_filter.py
+QT_QPA_PLATFORM=offscreen python3 tests/test_pen_intent.py
 ```
 
 一键运行全部测试：
@@ -155,6 +157,7 @@ tests/test_shape_tools.py  几何形状工具测试（23 项：build_shape_path 
 tests/test_shape_square.py 形状工具 Shift 等比例约束测试（15 项：constrain_square_endpoint 等边/四象限/方向无关/零长度兜底/无副作用、端到端矩形→正方形与椭圆→正圆、落笔瞬间锁定修饰键、不按 Shift 零回归、激光互斥、序列化往返/撤销重做/PNG+SVG 导出零侵入）
 tests/test_export_size_limit.py 导出尺寸安全上限测试（14 项：clamp_export_size 常规零回归/恰好等于上限/横竖图等比限幅/双边超限/自定义上限/非法入参兜底/至少 1px/纯函数确定性；view.export_image 默认零回归、集成限幅、放大后限幅；主窗口导出入口完好）
 tests/test_svg_grid.py        SVG 网格导出同源性测试（13 项：grid_lines_svg 几何对齐/线数/非法步长/空 rect/非法色/线数上限；开关网格零回归与差异、网格线绘制顺序、场景零侵入、PNG/SVG 随网格同源变化、空板网格）
+tests/test_pen_intent.py      笔触/线宽感知答疑测试（16 项：_normalize_width 容错、analyze_board 线宽分布 widths 与自然笔计数 natural_count（仅非橡皮/老文件零回归）、pen 意图关键词与优先级、针对性回答、ask 端到端与通用问题零回归）
 ```
 
 全量 headless 测试共 **368 项**全部通过（`QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q`）。退出阶段偶发的 `bool_dealloc` 为当前 offscreen + C 扩展环境的已知终析告警，不影响测试结果（进程退出码 0）。

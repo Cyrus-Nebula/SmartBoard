@@ -100,6 +100,24 @@ _SHAPE_RECT = "rect"
 _SHAPE_ELLIPSE = "ellipse"
 
 
+def _normalize_width(w):
+    """把笔迹 width 归一为正整数（像素）；非法/缺失返回 None（纯标准库）。
+
+    - 兼容 int / float / 纯数字字符串；负数、0、NaN、inf、非数字一律 None；
+    - 与 _normalize_color 一样刻意不依赖 PySide6 / QColor，保持本模块
+      「无 GUI 依赖、兼容 Python 3.7」的特性，便于纯单测覆盖。
+    """
+    if isinstance(w, bool) or w is None:
+        return None
+    try:
+        v = float(w)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(v) or math.isinf(v) or v <= 0.0:
+        return None
+    return int(round(v))
+
+
 def _polyline_length(points):
     """采样点折线总长（场景坐标 px），容错跳过脏点。
 
@@ -186,6 +204,8 @@ def analyze_board(board):
         几何形状笔迹按形状周长计算（见 shape_stroke_length），不再误算为对角线；
       - shapes：几何形状笔迹条数（rect / ellipse）；shape_breakdown：各形状分布；
       - bbox：所有非橡皮笔迹的包围盒 {"x","y","w","h"}（无笔迹时为 None），反映版面布局；
+      - widths：{线宽(int): 出现次数}（仅非橡皮笔迹），反映教师的笔画粗细习惯；
+      - natural_count：自然笔（速度感知变宽，含 half_widths 字段）笔迹条数；
       - empty：是否空白白板。
     这些量化指标让本地答疑能给出「板书偏少 / 建议用荧光笔突出重点」等可执行的板面建议，
     也可作为结构化上下文随远程请求一并发送，让真实大模型更快把握板面规模与配色，
@@ -196,6 +216,8 @@ def analyze_board(board):
     ink_length = 0.0
     shapes = 0
     shape_breakdown = {}
+    widths = {}          # 线宽分布 {int 线宽: 条数}（仅非橡皮笔迹）
+    natural_count = 0    # 自然笔（半宽变宽笔迹）条数
     min_x = min_y = None
     max_x = max_y = None
     if isinstance(board, dict):
@@ -213,6 +235,15 @@ def analyze_board(board):
                 c = _normalize_color(s.get("color"))
                 if c:
                     colors[c] = colors.get(c, 0) + 1
+                # 线宽分布与自然笔计数（与配色同口径，仅统计非橡皮笔迹）：
+                # width 非法 / 缺失时由 _normalize_width 返回 None 并跳过，
+                # 脏数据不会打断统计；变宽笔迹以 half_widths 字段标识，
+                # 代表教师启用了「自然笔」。
+                w = _normalize_width(s.get("width"))
+                if w is not None:
+                    widths[w] = widths.get(w, 0) + 1
+                if s.get("half_widths"):
+                    natural_count += 1
             # 仅统计「非橡皮」笔迹的板书量与版面（橡皮是修正动作，不应计入有效板书面积）
             if not is_eraser:
                 pts = _stroke_points(s)
@@ -248,6 +279,8 @@ def analyze_board(board):
         "ink_length": ink_length,
         "shapes": shapes,
         "shape_breakdown": shape_breakdown,
+        "widths": widths,
+        "natural_count": natural_count,
         "bbox": bbox,
         "empty": total == 0,
     }
@@ -272,6 +305,9 @@ _QUESTION_INTENTS = (
     ("shape", ("图形", "形状", "矩形", "椭圆", "正方形", "正圆", "几何")),
     ("highlight", ("荧光笔", "荧光", "高亮", "重点", "标注")),
     ("color", ("颜色", "配色", "色彩", "几种色", "什么色")),
+    # 笔触/线宽：与「自然笔」开关呼应，回答用了几种线宽、主笔宽、是否用了变宽笔。
+    # 关键词刻意避开 layout 的「多宽」（那是问版面跨度），只匹配明确指向笔画粗细的词。
+    ("pen", ("线宽", "笔宽", "笔画宽", "笔触", "粗细", "多粗", "自然笔", "变宽")),
     ("eraser", ("橡皮", "擦除", "擦掉", "修改", "纠错", "改动", "修正")),
     # 版面/布局：与 analyze_board 的 bbox 统计呼应，回答板书范围与排版建议。
     # 关键词须避开上面更具体的意图（如「图形」「高亮」），只有纯版面提问才命中。
@@ -360,6 +396,8 @@ def answer_for_intent(intent, stats):
     breakdown = stats.get("shape_breakdown", {}) or {}
     ink = stats.get("ink_length", 0.0)
     bbox = stats.get("bbox")
+    widths = stats.get("widths", {}) or {}
+    natural = stats.get("natural_count", 0)
 
     if intent == "count":
         text = "当前白板共 %d 条内容（笔迹 %d 条" % (total, normal)
@@ -378,6 +416,18 @@ def answer_for_intent(intent, stats):
         text = "当前板面使用 %d 种颜色：%s" % (len(colors), detail)
         if dominant:
             text += "，其中 %s 用得最多" % dominant
+        return text + "。"
+
+    if intent == "pen":
+        if not widths:
+            return "当前白板尚未记录笔画线宽信息。"
+        ordered = sorted(widths.items(), key=lambda kv: (-kv[1], kv[0]))
+        detail = "、".join("%dpx ×%d" % (w, n) for w, n in ordered[:6])
+        dominant_w = ordered[0][0]
+        text = "当前板面用了 %d 种线宽：%s，最常用 %dpx" % (
+            len(widths), detail, dominant_w)
+        if natural:
+            text += "，其中 %d 条为自然笔（随书写速度变粗细）" % natural
         return text + "。"
 
     if intent == "shape":
