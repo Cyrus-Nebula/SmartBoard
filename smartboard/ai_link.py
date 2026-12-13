@@ -46,6 +46,13 @@ def board_dict_to_text(board):
             shape_part=shape_part,
         )
     ]
+    # 可读性概览：默认白板且无低对比笔迹时不输出任何额外行（老文件逐字零回归）；
+    # 非白背景或在低对比笔迹时补一句，让本地/远程 AI 都能感知投影可读性风险。
+    bg = stats.get("background")
+    low = stats.get("low_contrast", 0)
+    if (bg and bg.lower() != DEFAULT_BACKGROUND) or low:
+        lines.append("背景色 %s；其中 %d 条笔迹与背景对比度偏低、投影可能看不清。"
+                     % (bg, low))
     for idx, s in enumerate(strokes, start=1):
         if not isinstance(s, dict):
             continue
@@ -192,6 +199,115 @@ def _normalize_color(c):
     return None
 
 
+# ---------------------------------------------------------------------------
+# 笔迹 / 背景对比度（可读性）感知
+#
+# 教学投影场景的真实痛点：教师把背景从白板切到黑板（或护眼绿）后，早先写下的
+# 深色笔迹与新背景明度接近，投影时学生几乎看不清，而现有 AI 答疑对配色只做
+# 数量统计、对背景变化全无感知，无法给出「看不清」这类可执行提醒。
+#
+# 这里新增一组纯标准库函数（无 GUI 依赖、兼容 Python 3.7），用 WCAG 2.1 的
+# 相对亮度与对比度比值量化「墨迹 vs 背景」的可辨性，并接入 analyze_board 统计、
+# 新提问意图与教学建议。默认白板 + 默认调色板全部高于阈值，老文件与既有答疑
+# 文本逐字零回归。
+# ---------------------------------------------------------------------------
+
+# 与 whiteboard.DEFAULT_BACKGROUND 保持一致（此处用字面量以维持本模块无 GUI 依赖）。
+DEFAULT_BACKGROUND = "#ffffff"
+
+# 低对比判定阈值（WCAG 对比度比值，1.0~21.0）。板书通常为大字号，WCAG 对大字号
+# 的可读性底线是 3:1；这里取更保守的 2.0，只标记「明显看不清」的笔迹，避免把
+# 白板上正常的彩色笔（如橙色约 2.4:1、绿色约 3.3:1）误报为低对比。黑板上的
+# 深色旧笔迹约 1.0~1.2:1，会被精准识别。
+LOW_CONTRAST_RATIO = 2.0
+
+
+def _srgb_linear(channel):
+    """把 0~255 的 sRGB 通道线性化（WCAG 2.1 公式），返回 0.0~1.0。"""
+    c = float(channel) / 255.0
+    if c <= 0.03928:
+        return c / 12.92
+    return ((c + 0.055) / 1.055) ** 2.4
+
+
+def relative_luminance(color):
+    """颜色的 WCAG 相对亮度（0.0~1.0）；非法颜色返回 None（纯函数）。
+
+    用 _normalize_color 归一后取 RGB，因此 #FFF / #ffffff / '#ffffff' 等价。
+    """
+    h = _normalize_color(color)
+    if h is None:
+        return None
+    r = int(h[1:3], 16)
+    g = int(h[3:5], 16)
+    b = int(h[5:7], 16)
+    return (0.2126 * _srgb_linear(r)
+            + 0.7152 * _srgb_linear(g)
+            + 0.0722 * _srgb_linear(b))
+
+
+def contrast_ratio(color_a, color_b):
+    """两色的 WCAG 对比度比值（1.0 同色 ~ 21.0 黑白）；任一色非法返回 None。
+
+    纯标准库、确定性，便于独立单测「黑白=21、同色=1、非法=None」。
+    """
+    la = relative_luminance(color_a)
+    lb = relative_luminance(color_b)
+    if la is None or lb is None:
+        return None
+    hi, lo = max(la, lb), min(la, lb)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def background_color_of(board):
+    """读取 board dict 的背景色并归一为 lowercase hex；缺省/非法回退默认白板。
+
+    老白板文件无 background 字段（默认白色主题不写入），返回 DEFAULT_BACKGROUND，
+    保证既有文件与统计口径零回归。纯函数。
+    """
+    if not isinstance(board, dict):
+        return DEFAULT_BACKGROUND
+    norm = _normalize_color(board.get("background"))
+    return norm if norm is not None else DEFAULT_BACKGROUND
+
+
+def count_low_contrast_strokes(board, background=None, threshold=LOW_CONTRAST_RATIO):
+    """统计与背景对比度偏低的「非橡皮、非荧光笔」笔迹，返回 (条数, 颜色分布)。
+
+    - background 缺省时从 board 读取（见 background_color_of）；
+    - 只统计非橡皮笔迹（橡皮是修正动作、本身以背景色覆盖，不构成可读墨迹）；
+      同时排除荧光笔——它半透明叠加、最终视觉是混合色，单独按原始色计算会误报；
+    - 颜色非法 / 无法计算对比度的笔迹跳过，不打断统计；
+    - threshold 非法（非数值 / <=0 / NaN / inf）回退默认常量，绝不抛异常。
+    仅标准库、确定性，便于独立单测，不改变 analyze_board 的既有字段。
+    """
+    bg = background if background is not None else background_color_of(board)
+    try:
+        th = float(threshold)
+    except (TypeError, ValueError):
+        th = LOW_CONTRAST_RATIO
+    if th <= 0.0 or math.isnan(th) or math.isinf(th):
+        th = LOW_CONTRAST_RATIO
+
+    count = 0
+    colors = {}
+    if not isinstance(board, dict):
+        return count, colors
+    for s in (board.get("strokes", []) or []):
+        if not isinstance(s, dict):
+            continue
+        if s.get("eraser") or s.get("highlighter"):
+            continue
+        ratio = contrast_ratio(s.get("color"), bg)
+        if ratio is None or ratio >= th:
+            continue
+        count += 1
+        c = _normalize_color(s.get("color"))
+        if c is not None:
+            colors[c] = colors.get(c, 0) + 1
+    return count, colors
+
+
 def analyze_board(board):
     """把白板 dict 解析为可量化的教学统计（确定性、纯标准库、无 GUI 依赖）。
 
@@ -206,10 +322,13 @@ def analyze_board(board):
       - bbox：所有非橡皮笔迹的包围盒 {"x","y","w","h"}（无笔迹时为 None），反映版面布局；
       - widths：{线宽(int): 出现次数}（仅非橡皮笔迹），反映教师的笔画粗细习惯；
       - natural_count：自然笔（速度感知变宽，含 half_widths 字段）笔迹条数；
+      - background：当前背景色（归一 lowercase hex，缺省/非法默认白板）；
+      - low_contrast：与背景对比度偏低、投影时可能看不清的笔迹条数（排除橡皮/荧光笔）；
+      - low_contrast_colors：低对比笔迹的颜色分布 {归一 hex: 条数}；
       - empty：是否空白白板。
-    这些量化指标让本地答疑能给出「板书偏少 / 建议用荧光笔突出重点」等可执行的板面建议，
-    也可作为结构化上下文随远程请求一并发送，让真实大模型更快把握板面规模与配色，
-    无需逐行解析采样点文本。
+    这些量化指标让本地答疑能给出「板书偏少 / 建议用荧光笔突出重点 / 配色看不清」等
+    可执行的板面建议，也可作为结构化上下文随远程请求一并发送，让真实大模型更快
+    把握板面规模与配色，无需逐行解析采样点文本。
     """
     total = normal = eraser = highlighted = 0
     colors = {}
@@ -269,6 +388,9 @@ def analyze_board(board):
         None if min_x is None
         else {"x": min_x, "y": min_y, "w": max_x - min_x, "h": max_y - min_y}
     )
+    # 可读性：墨迹与背景的对比度感知（纯统计，不改变上面任何既有字段）
+    bg_color = background_color_of(board)
+    low_count, low_colors = count_low_contrast_strokes(board, bg_color)
     return {
         "total": total,
         "normal": normal,
@@ -282,6 +404,9 @@ def analyze_board(board):
         "widths": widths,
         "natural_count": natural_count,
         "bbox": bbox,
+        "background": bg_color,
+        "low_contrast": low_count,
+        "low_contrast_colors": low_colors,
         "empty": total == 0,
     }
 
@@ -317,6 +442,11 @@ _QUESTION_INTENTS = (
     # amount 的「写了多少」抢先命中，答成板书长度而非条数（答非所问）。
     ("count", ("多少条", "几条", "几笔", "多少笔", "条数", "有多少条", "多少个笔迹")),
     ("amount", ("板书量", "写了多少", "多少字", "内容多", "篇幅")),
+    # 可读性/对比度：与「颜色」「高亮」意图区分——这里问的是「看不看得清」，
+    # 关键词聚焦投影看不清、字太淡、对比不足等，不含「颜色/重点/高亮」等已被占用的词。
+    ("contrast", ("看不清", "看不清楚", "看不清", "太淡", "太浅", "很淡", "很浅",
+                  "对比度", "对比不足", "可读性", "看不明显", "不明显", "认不出",
+                  "辨识度", "模糊不清")),
 )
 
 
@@ -450,6 +580,21 @@ def answer_for_intent(intent, stats):
             return ("当前板面有 %d 处橡皮修正，可顺势把这些位置作为易错点讲解。"
                     % eraser)
         return "当前板面没有橡皮修正痕迹。"
+
+    if intent == "contrast":
+        low = stats.get("low_contrast", 0)
+        bg = stats.get("background", DEFAULT_BACKGROUND)
+        if low:
+            low_colors = stats.get("low_contrast_colors", {}) or {}
+            detail = "、".join("%s ×%d" % (c, n) for c, n in
+                              sorted(low_colors.items(), key=lambda kv: (-kv[1], kv[0])))
+            text = ("当前背景为 %s，检测到 %d 条笔迹与背景对比度偏低、投影时可能看不清"
+                    % (bg, low))
+            if detail:
+                text += "（" + detail + "）"
+            return (text + "；建议切换更合适的背景主题，或把这些笔迹改成与背景反差更大的颜色。")
+        return ("当前背景为 %s，未检测到明显低对比的笔迹，正常投影下应可清晰辨认。"
+                % bg)
 
     if intent == "amount":
         text = "当前板书墨迹总长约 %.0f 场景像素" % ink
@@ -600,6 +745,14 @@ class AITeacher:
         if len(colors) >= 3:
             suggestions.append(
                 "已用 %d 种颜色分层标注，对比与强调更清晰" % len(colors))
+        # 可读性：切到深色/彩色背景后，早先写下的笔迹可能与新背景明度接近，
+        # 投影时学生看不清。给出可执行的补救建议（换背景 / 换高对比色）。
+        low = stats.get("low_contrast", 0)
+        if low:
+            bg = stats.get("background", DEFAULT_BACKGROUND)
+            suggestions.append(
+                "当前背景 %s 下有 %d 条笔迹对比度偏低、投影可能看不清，"
+                "建议切换背景主题或改用反差更大的颜色" % (bg, low))
         return suggestions
 
     def _ask_remote(self, question, context="", stats=None):
