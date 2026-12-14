@@ -271,6 +271,28 @@ def background_color_of(board):
     return norm if norm is not None else DEFAULT_BACKGROUND
 
 
+# 与 whiteboard.BACKGROUND_THEMES 的三种教学主题保持一致（此处用字面量，
+# 维持本模块「无 GUI 依赖」特性；键为 _normalize_color 归一后的 lowercase hex）。
+_BACKGROUND_LABELS = {
+    "#ffffff": "白板",
+    "#1e1e1e": "黑板",
+    "#e3f0e3": "护眼绿",
+}
+
+
+def background_label(color):
+    """把背景色翻译为教师熟悉的主题名（白板 / 黑板 / 护眼绿）。
+
+    - 已知主题色 → 主题名；自定义背景色 → 「自定义背景 #xxxxxx」；
+    - 缺省 / 非法入参 → 回退「白板」，与 background_color_of 的兜底口径一致。
+    纯标准库、确定性、无 GUI 依赖，兼容 Python 3.7，便于独立单测。
+    """
+    h = _normalize_color(color)
+    if h is None:
+        return "白板"
+    return _BACKGROUND_LABELS.get(h, "自定义背景 %s" % h)
+
+
 def count_low_contrast_strokes(board, background=None, threshold=LOW_CONTRAST_RATIO):
     """统计与背景对比度偏低的「非橡皮、非荧光笔」笔迹，返回 (条数, 颜色分布)。
 
@@ -429,6 +451,11 @@ _QUESTION_INTENTS = (
     ("summary", ("总结", "概括", "小结", "回顾", "归纳", "梳理")),
     ("shape", ("图形", "形状", "矩形", "椭圆", "正方形", "正圆", "几何")),
     ("highlight", ("荧光笔", "荧光", "高亮", "重点", "标注")),
+    # 背景主题：与 analyze_board 的 background 字段呼应，回答教师「背景是什么
+    # 颜色 / 用的是黑板还是白板 / 护眼绿主题」这类提问。必须排在 color 之前，
+    # 否则「背景是什么颜色」会被 color 的「颜色 / 什么色」抢先命中而答非所问。
+    # 关键词不含「白板 / 主题 / 看不清」等泛词，避免误伤条数 / 总结 / 对比度提问。
+    ("background", ("背景", "底色", "黑板", "护眼绿")),
     ("color", ("颜色", "配色", "色彩", "几种色", "什么色")),
     # 笔触/线宽：与「自然笔」开关呼应，回答用了几种线宽、主笔宽、是否用了变宽笔。
     # 关键词刻意避开 layout 的「多宽」（那是问版面跨度），只匹配明确指向笔画粗细的词。
@@ -536,6 +563,18 @@ def answer_for_intent(intent, stats):
         if shapes:
             text += "、几何图形 %d 个" % shapes
         return text + "）。"
+
+    if intent == "background":
+        bg = stats.get("background", DEFAULT_BACKGROUND)
+        label = background_label(bg)
+        # 自定义背景色描述里已含 hex，避免重复拼接两次色值
+        desc = label if label.startswith("自定义") else "%s（%s）" % (label, bg)
+        low = stats.get("low_contrast", 0)
+        if low:
+            return ("当前使用 %s，检测到 %d 条笔迹与背景对比度偏低、投影时可能看不清；"
+                    "建议切换背景主题或改用反差更大的墨色。" % (desc, low))
+        return ("当前使用 %s，未检测到明显低对比的笔迹，正常投影下应可清晰辨认。"
+                % desc)
 
     if intent == "color":
         if not colors:
