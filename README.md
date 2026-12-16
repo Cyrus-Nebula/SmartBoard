@@ -62,6 +62,7 @@ python main.py
     - **版面布局感知答疑（新增）**：`analyze_board` 早已计算 `bbox`（板书包围盒）却从未用于本地答疑，教师问「版面 / 布局 / 排版 / 写在什么位置」只能得到笼统回答。现新增 `layout` 意图，由纯函数 `layout_summary` 基于 `bbox` 汇报板书跨度、横纵比，并给出可执行建议（横向铺开注意投影范围 / 纵向铺开注意滚动 / 比例均衡适合整体讲解）；空板、非法 `bbox` 均安全兜底不抛异常。纯标准库、无 GUI 依赖、兼容 Python 3.7，独立单测覆盖；只增强本地答疑文本，对 `analyze_board`、`stats` 结构与远程请求零侵入。
     - **笔触/线宽感知答疑（新增）**：教师问「用了多粗的笔 / 线宽是多少 / 笔触粗细 / 用了几处自然笔」此前会被判为通用问题、答非所问。现 `analyze_board` 新增 `widths`（各线宽出现条数，仅非橡皮笔迹）与 `natural_count`（速度感知变宽的自然笔条数）两个统计维度，新增纯函数 `_normalize_width` 统一归一线宽（int/float/数字字符串→正整数，非法值跳过）；`pen` 意图据此汇报「用了几种线宽、最常用线宽、是否用了自然笔」。纯标准库、无 GUI 依赖、兼容 Python 3.7；关键词与 `color`/`shape`/`layout`/`count`/`eraser` 无冲突，无法识别的问题与老白板文件（无 `half_widths`）逐字零回归，16 项独立单测覆盖。
   - **背景主题感知答疑（新增）**：教师问「背景是什么颜色 / 用的是黑板还是白板 / 护眼绿主题」此前会被判为通用问题、答非所问——尽管 `analyze_board` 早已统计 `background` 字段。现新增 `background` 意图（关键词「背景 / 底色 / 黑板 / 护眼绿」，刻意排在 `color` 之前，避免「背景是什么颜色」被配色意图抢答；不含「白板 / 主题 / 看不清」等泛词以避开条数、总结、对比度提问），由纯函数 `background_label` 把背景色翻译为教师熟悉的主题名（白板 / 黑板 / 护眼绿，自定义色回退 hex），并结合既有 `low_contrast` 统计给出可读性建议（如黑板下深色旧笔迹看不清时提示换背景或换高对比墨色）。不改 `analyze_board` / `stats` 结构 / 远程请求 / 界面，通用问题逐字零回归；纯标准库、无 GUI 依赖、兼容 Python 3.7，17 项独立单测覆盖。
+  - **板书完整性自查（新增）**：教师问「这块板书完整吗 / 教学要素齐全吗 / 还缺什么 / 讲解到位吗」此前会被判为通用问题、只得到千篇一律的板面统计，答非所问。现新增 `completeness` 意图（关键词「完整 / 要素 / 自查 / 齐全 / 还缺 / 漏了 / 到位」等，置于意图表末尾作最低优先级，含「图形 / 颜色 / 总结」等更具体词的问题仍归原意图），由纯函数 `completeness_check` 把零散统计组织成教师用得上的**「已具备 / 待补充」教学要素清单**：逐项检查板书主体、几何图示、重点高亮、多色分层、易错点标注（橡皮修正为加分项），并对缺失项给出可执行动作（如「用 R/O 画示意图」「用 H 高亮结论」），低对比笔迹另附投影前可读性提醒。区别于 `summary` 的平铺统计，本能力聚焦「讲解是否完整、学生能否跟上」，把 AI 从「统计复述」升级为「教学质检助手」。只读 `analyze_board` 既有字段、不改 `stats` 结构 / 远程请求 / 界面；空板与非法字段安全兜底、NaN 按缺失处理、不修改入参、确定性；通用问题与既有 11 类意图逐字零回归。纯标准库、无 GUI 依赖、兼容 Python 3.7，21 项独立单测覆盖（含 NaN/inf 非有限值容错）。
 - **可见内容感知的「适应内容 / 导出图片」**：`适应内容`（`Ctrl+F`）与`导出图片`现在只根据**真实板书**计算内容边界，**橡皮擦笔迹不再撑大画面**。橡皮擦以背景色覆盖、本身不产生可见墨迹，旧实现把它计入 `itemsBoundingRect()` 后，教师在空白处随手一擦就会让板书被缩到角落、导出的 PNG 凭空多出大片留白。修复后边界口径与旧实现完全一致（同一套 Qt 场景包围盒），仅多一层「排除橡皮擦」过滤：无橡皮擦时结果逐像素相同，对既有书写/序列化零侵入；整板只剩橡皮擦（等同空白板）时自动回退默认画布 / 复位视图。
 - **书写辅助网格**：工具栏「网格」按钮（或快捷键 `G`）可叠加一层极淡的参考线，帮助教师保持书写水平、对齐图形与公式，尤其适合投影授课。网格画在场景背景层，因此视图与 PNG 导出均「所见即所得」地包含它；**默认关闭**，对既有书写、橡皮擦、序列化与导出管线零侵入。
 - **键盘快捷键**：为常用操作提供快捷键，书写过程中无需切换鼠标即可撤销/重做/清空/切换橡皮擦（见下方列表）。
@@ -121,6 +122,7 @@ QT_QPA_PLATFORM=offscreen python3 tests/test_rdp_segment_distance.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_spike_filter.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_pen_intent.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_background_intent.py
+QT_QPA_PLATFORM=offscreen python3 tests/test_completeness_intent.py
 ```
 
 一键运行全部测试：
@@ -161,6 +163,7 @@ tests/test_export_size_limit.py 导出尺寸安全上限测试（14 项：clamp_
 tests/test_svg_grid.py        SVG 网格导出同源性测试（13 项：grid_lines_svg 几何对齐/线数/非法步长/空 rect/非法色/线数上限；开关网格零回归与差异、网格线绘制顺序、场景零侵入、PNG/SVG 随网格同源变化、空板网格）
 tests/test_pen_intent.py      笔触/线宽感知答疑测试（16 项：_normalize_width 容错、analyze_board 线宽分布 widths 与自然笔计数 natural_count（仅非橡皮/老文件零回归）、pen 意图关键词与优先级、针对性回答、ask 端到端与通用问题零回归）
 tests/test_background_intent.py 背景主题感知答疑测试（17 项：background_label 三主题翻译/自定义色/非法兜底、background 意图关键词与优先于 color 的优先级、既有意图与通用问题零回归、按主题名作答结合低对比统计、ask 端到端与 stats 结构零侵入）
+tests/test_completeness_intent.py 板书完整性自查测试（21 项：completeness_check 的已具备/待补充清单、要素齐全/稀疏板书、低对比提醒、空板与非 dict/非法字段/NaN 兜底、±inf 墨迹长度按缺失处理、低对比字段为 inf 安全兜底、不修改入参与确定性；classify_question 关键词命中与既有 11 类意图/general 零回归；answer_for_intent 针对回答与空板兜底；ask 端到端针对性追加、通用问题逐字零回归、stats 结构零污染）
 ```
 
-全量 headless 测试共 **489 项**全部通过（`QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q`）。退出阶段偶发的 `bool_dealloc` 为当前 offscreen + C 扩展环境的已知终析告警，不影响测试结果（进程退出码 0）。
+全量 headless 测试共 **510 项**全部通过（`QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q`）。退出阶段偶发的 `bool_dealloc` 为当前 offscreen + C 扩展环境的已知终析告警，不影响测试结果（进程退出码 0）。

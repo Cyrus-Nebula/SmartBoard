@@ -474,6 +474,11 @@ _QUESTION_INTENTS = (
     ("contrast", ("看不清", "看不清楚", "看不清", "太淡", "太浅", "很淡", "很浅",
                   "对比度", "对比不足", "可读性", "看不明显", "不明显", "认不出",
                   "辨识度", "模糊不清")),
+    # 完整性自查：与 summary（平铺统计）区分——这里问的是"讲解要素是否齐全"。
+    # 放在最后（最低优先级）：含「图形 / 颜色 / 总结」等更具体词的问题仍归原意图；
+    # 关键词刻意避开上面所有已占用词与 general 兜底问题（如「这道题怎么讲」）。
+    ("completeness", ("完整", "完整性", "要素", "自查", "齐全", "缺什么", "还缺",
+                      "漏了", "漏掉", "到位", "够不够全面", "全不全", "够全面")),
 )
 
 
@@ -536,9 +541,96 @@ def layout_summary(stats):
     return text
 
 
+def completeness_check(stats):
+    """依据 analyze_board 的统计生成"板书完整性自查"清单（纯函数）。
+
+    把零散的量化指标组织成教师用得上的自查视角：哪些教学要素已具备、
+    哪些还可以补充。区别于 summary 的"平铺统计"，completeness 聚焦
+    "讲解是否完整、学生能否跟上"，给出可执行的下一步动作。
+
+    检查的教学要素（均复用 analyze_board 既有字段，零侵入 stats 结构）：
+    - 板书主体：有实质墨迹（normal >= 1 且 ink_length > 0）；
+    - 几何图示：shapes >= 1（示意图帮助理解抽象概念）；
+    - 重点高亮：highlighted >= 1（荧光笔强调结论）；
+    - 多色分层：colors >= 2（颜色区分概念层次）；
+    - 易错点标注：eraser >= 1（加分项，把橡皮修正转化为讲解机会）；
+    - 可读性：low_contrast == 0（否则投影前提醒）。
+
+    容错约定：
+    - 空板 / 非 dict / 关键字段非法时返回安全兜底句，绝不抛异常；
+    - 只读取 stats，不修改它；NaN/inf 等非有限数值一律按"缺失"处理；
+    - 纯标准库、无 GUI 依赖、兼容 Python 3.7、确定性，便于独立单测。
+    """
+    if not isinstance(stats, dict) or stats.get("empty"):
+        return "当前白板为空，暂无板书可做完整性自查，建议先书写再提问。"
+    try:
+        normal = int(stats.get("normal", 0) or 0)
+        ink = float(stats.get("ink_length", 0.0) or 0.0)
+        shapes = int(stats.get("shapes", 0) or 0)
+        highlighted = int(stats.get("highlighted", 0) or 0)
+        eraser = int(stats.get("eraser", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return "当前白板暂无可做完整性自查的内容。"
+    # ink_length 是浮点量，脏坐标可能算出 NaN 或 inf。NaN/inf 都属"非有限值"，
+    # 与本模块 _normalize_width 等归一化函数"NaN/inf 一律按缺失"的口径保持一致：
+    # 非有限的墨迹长度不能作为"板书主体已具备"的凭据，归零后自然落入待补充分支。
+    if math.isnan(ink) or math.isinf(ink):
+        ink = 0.0
+
+    colors = stats.get("colors", {}) or {}
+    have = []    # 已具备的教学要素
+    todo = []    # 建议补充的教学要素
+
+    # 1) 板书主体：有实质墨迹才算形成讲解主体
+    if normal >= 1 and ink >= 1.0:
+        have.append("板书主体")
+    else:
+        todo.append("板书主体内容（先写下关键概念与步骤）")
+    # 2) 几何图示
+    if shapes >= 1:
+        have.append("几何图示")
+    else:
+        todo.append("几何图示（可用「矩形 / 椭圆」快捷键 R / O 画示意图）")
+    # 3) 重点高亮
+    if highlighted >= 1:
+        have.append("重点高亮")
+    else:
+        todo.append("重点高亮（可用「荧光笔」快捷键 H 强调结论）")
+    # 4) 多色分层
+    if isinstance(colors, dict) and len(colors) >= 2:
+        have.append("多色分层")
+    else:
+        todo.append("多色分层（用不同颜色区分概念层次）")
+    # 5) 易错点标注：加分项，有则肯定，不作为"必须补充"项
+    if eraser >= 1:
+        have.append("易错点标注（%d 处橡皮修正）" % eraser)
+
+    text = "板书完整性自查："
+    if have:
+        text += "已具备" + "、".join(have) + "。"
+    else:
+        text += "尚未形成可辨认的板书主体。"
+    if todo:
+        text += "建议补充" + "；".join(todo) + "，让讲解更完整。"
+    else:
+        text += "各教学要素较齐全，可按板书顺序逐步讲解。"
+
+    # 可读性兜底提醒：与 contrast 意图呼应，只在确有低对比笔迹时附一句，
+    # 不抢占 contrast 意图的专门问答。
+    try:
+        low = int(stats.get("low_contrast", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        low = 0
+    if low > 0:
+        text += " 另有 %d 条笔迹对比度偏低，投影前请先确认清晰可见。" % low
+    return text
+
+
 def answer_for_intent(intent, stats):
     """按意图与板面统计生成一句针对性回答；无需回答时返回 None。
 
+    支持的意图：count / background / color / pen / shape / highlight / eraser /
+    contrast / amount / layout / completeness（板书完整性自查）/ summary。
     stats 来自 analyze_board。返回 None 时调用方保持既有回答行为，确保老问题
     （含无法识别的提问）逐字不变、零回归。纯逻辑、确定性、无 GUI 依赖。
     """
@@ -644,6 +736,9 @@ def answer_for_intent(intent, stats):
 
     if intent == "layout":
         return layout_summary(stats)
+
+    if intent == "completeness":
+        return completeness_check(stats)
 
     if intent == "summary":
         text = "这块板书共 %d 条内容（笔迹 %d 条" % (total, normal)
