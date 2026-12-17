@@ -62,7 +62,9 @@ def board_dict_to_text(board):
             _SHAPE_RECT: "矩形", _SHAPE_ELLIPSE: "椭圆",
         }.get(s.get("shape"))
         kind = shape_label or ("橡皮擦" if s.get("eraser") else "笔迹")
-        pts = s.get("points", []) or []
+        # 用 _finite_point 过滤脏坐标（NaN/inf），与 analyze_board 同源，
+        # 避免损坏文件的非有限值进入快照文本、干扰 AI 判断（正常点零回归）。
+        pts = _stroke_points(s)
         # 仅采样首尾若干点，避免超长快照淹没关键信息
         if len(pts) > 5:
             sample = pts[:3] + ["..."] + pts[-2:]
@@ -86,18 +88,42 @@ def _fmt_point(p):
     return str(p)
 
 
-def _stroke_points(s):
-    """把一条笔迹的 points 字段解析为 [(x, y), ...] 浮点坐标列表（容错、去脏数据）。
+def _finite_point(p):
+    """把点解析为 (x, y) **有限**浮点二元组；脏点返回 None（纯标准库）。
 
+    脏点包括：非二元组 / 长度不足 / 坐标不可转 float / NaN / ±inf。
+    Python 的 ``json.load`` 默认接受 NaN、Infinity、-Infinity 这些非标准 JSON
+    字面量，因此外部工具生成或轻微损坏的白板文件完全可能带入非有限坐标。
+    若不在解析源头拦下，它们会经 ``float()`` 悄悄混入点序列，进而把 bbox
+    与墨迹长度污染成 NaN/inf，让 AI 答疑输出「nan 场景像素」这类荒谬结果。
+
+    把容错口径统一到本函数，供 ``_stroke_points`` / ``_polyline_length`` /
+    ``shape_stroke_length`` 共用，保证所有教学统计对脏坐标免疫。
+    兼容 Python 3.7、无 GUI 依赖、确定性，便于独立单测。
+    """
+    if not (isinstance(p, (list, tuple)) and len(p) >= 2):
+        return None
+    try:
+        x = float(p[0])
+        y = float(p[1])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if math.isnan(x) or math.isnan(y) or math.isinf(x) or math.isinf(y):
+        return None
+    return (x, y)
+
+
+def _stroke_points(s):
+    """把一条笔迹的 points 字段解析为 [(x, y), ...] **有限**浮点坐标列表。
+
+    复用 :func:`_finite_point` 跳过脏点（含 NaN/inf），使 bbox 统计对损坏文件免疫。
     仅用标准库，保持本模块「无 GUI 依赖、兼容 Python 3.7」的特性，便于纯单测覆盖。
     """
     out = []
     for p in (s.get("points", []) or []):
-        if isinstance(p, (list, tuple)) and len(p) >= 2:
-            try:
-                out.append((float(p[0]), float(p[1])))
-            except (TypeError, ValueError):
-                continue
+        xy = _finite_point(p)
+        if xy is not None:
+            out.append(xy)
     return out
 
 
@@ -128,16 +154,14 @@ def _normalize_width(w):
 def _polyline_length(points):
     """采样点折线总长（场景坐标 px），容错跳过脏点。
 
-    与 _stroke_points 的容错口径完全一致（非二元组 / 无法转 float 的点跳过）。
+    与 _stroke_points 的容错口径完全一致：非二元组 / 无法转 float / NaN / ±inf
+    的点一律跳过（见 :func:`_finite_point`），避免单条脏坐标把板书量污染成 nan。
     """
     total = 0.0
     prev = None
     for p in (points or []):
-        if not (isinstance(p, (list, tuple)) and len(p) >= 2):
-            continue
-        try:
-            cur = (float(p[0]), float(p[1]))
-        except (TypeError, ValueError):
+        cur = _finite_point(p)
+        if cur is None:
             continue
         if prev is not None:
             dx, dy = cur[0] - prev[0], cur[1] - prev[1]
@@ -165,11 +189,9 @@ def shape_stroke_length(shape, points):
         return _polyline_length(points)
     pts = []
     for p in (points or []):
-        if isinstance(p, (list, tuple)) and len(p) >= 2:
-            try:
-                pts.append((float(p[0]), float(p[1])))
-            except (TypeError, ValueError):
-                continue
+        xy = _finite_point(p)
+        if xy is not None:
+            pts.append(xy)
     if len(pts) < 2:
         return 0.0
     x0, y0 = pts[0]

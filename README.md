@@ -55,6 +55,7 @@ python main.py
 - **AI 教学联动**：工具栏「AI 答疑」可将当前白板内容作为上下文向 AI 提问；默认本地规则答疑（无需联网即可演示）。已配置 `SMARTBOARD_AI_ENDPOINT`（及可选的 `SMARTBOARD_AI_KEY`）时，会经**标准库 `urllib` 真正发起一次 HTTP 请求**接入远程大模型——无需 `requests` 等第三方依赖，兼容 Python 3.7；请求带 8s 超时，响应兼容「纯文本 / `{"answer": ...}` / OpenAI 风格 `{"choices":[...]}`」三种格式；**任何网络异常、超时或畸形响应都会优雅降级到本地答疑**，绝不抛异常中断白板使用（密钥经 Bearer 头注入，不写死、不改动界面代码）。
   - **板面感知答疑（新增）**：本地答疑不再只是笼统提示，而是基于白板结构化统计（`analyze_board`）给出有针对性的教学建议——如实汇报「共 N 条内容（笔迹 M 条，含 K 处橡皮修正）、主要配色」，并据此提示「按步骤讲解 / 用不同颜色高亮关键结论」等；空白白板会额外提示先书写再提问。统计纯标准库实现、无 GUI 依赖，兼容 Python 3.7，便于单元覆盖。
   - **远程请求携带 stats 上下文（新增）**：调用远程后端时，请求体在原有 `question` / `context` 之外附带 `stats`（笔迹数、橡皮次数、配色分布等结构化摘要），让真实大模型更快把握板面规模与配色，无需逐行解析采样点文本；`context` 文本仍保留以兼容既有后端。
+  - **脏坐标免疫（新增）**：Python 的 `json.load` 默认接受 `NaN` / `Infinity` 字面量，外部生成或轻微损坏的白板文件可能带入非有限坐标。现在在统计源头用 `_finite_point` 统一解析口径——非二元组 / 非数值 / NaN / ±inf 的坐标一律跳过，`bbox`、板书量 `ink_length`、几何周长、文本快照全部免疫，AI 答疑不再输出「nan 场景像素」这类荒谬结果。与上次「消费端兜底」互补（本次为源头加固）；正常有限坐标逐字零回归，纯标准库、无 GUI 依赖、兼容 Python 3.7。
   - **板面感知「教学建议」（新增）**：`analyze_board` 在原有统计外新增量化指标——`ink_length`（板书采样点折线总长，量化「写了多少」）、`bbox`（非橡皮笔迹的版面包围盒，反映布局）、`highlighted`（荧光笔使用条数）；本地答疑据此给出**可执行的下一步动作**而非泛泛而谈：板书量偏少时提示补充步骤/图示、已有内容却未用荧光笔时建议高亮突出重点、已用高亮时引导聚焦、含橡皮修正时顺势讲解易错点、多色分层时给予肯定。统计纯标准库实现、无 GUI 依赖，兼容 Python 3.7，便于单元覆盖。
   - **几何形状感知修正（新增）**：`analyze_board` 现在识别几何形状笔迹的 `shape` 字段（矩形 / 椭圆），把示意图按**真实周长**计入板书量——100×100 正方形的板书量由误算的对角线 ~141px 修正为周长 400px，椭圆用 Ramanujan 近似、正圆精确为 2πr；新增 `shapes` / `shape_breakdown` 统计。文本快照明确标注形状类型与「两点为对角点」口径，本地答疑据此不再对画满示意图的板书反报「板面内容偏少」，改为引导在图旁标注关键步骤与公式。纯标准库实现、无 GUI 依赖，兼容 Python 3.7；无 `shape` 字段的老白板统计与快照文本逐字不变，对书写、序列化与导出零侵入。
   - **问题意图感知答疑（新增）**：本地答疑不再「答非所问」——识别教师提问意图（**数量 / 配色 / 几何图形 / 荧光笔高亮 / 橡皮修正 / 板书量 / 版面布局 / 总结**八类），基于 `analyze_board` 的结构化统计给出**针对性回答**：问「有多少条笔迹」精确报出条数与构成，问「用了什么颜色」列出配色分布与主色，问「总结一下」给出板书全貌。无法识别的问题（如「什么是函数？」）保持原有回答逐字不变，零回归。纯关键词分类（`classify_question`）+ 统计回答（`answer_for_intent`）均为标准库纯函数、无 GUI 依赖，兼容 Python 3.7，独立单测覆盖；只增强本地答疑文本，不触碰远程请求、书写、序列化与导出。
@@ -123,6 +124,7 @@ QT_QPA_PLATFORM=offscreen python3 tests/test_spike_filter.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_pen_intent.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_background_intent.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_completeness_intent.py
+QT_QPA_PLATFORM=offscreen python3 tests/test_nonfinite_coords.py
 ```
 
 一键运行全部测试：
@@ -160,6 +162,7 @@ tests/test_shift_line.py  Shift 直线约束测试（16 项：45° 角度吸附�
 tests/test_shape_tools.py  几何形状工具测试（23 项：build_shape_path 矩形/椭圆/方向无关/非法值兜底、shape 字段序列化往返与老文件兼容、端到端两点形状笔与轨迹忽略、与 Shift/橡皮/荧光/激光/自然笔双向互斥、撤销重做、PNG/SVG 导出零侵入、主窗口按钮/状态栏联动）
 tests/test_shape_square.py 形状工具 Shift 等比例约束测试（15 项：constrain_square_endpoint 等边/四象限/方向无关/零长度兜底/无副作用、端到端矩形→正方形与椭圆→正圆、落笔瞬间锁定修饰键、不按 Shift 零回归、激光互斥、序列化往返/撤销重做/PNG+SVG 导出零侵入）
 tests/test_export_size_limit.py 导出尺寸安全上限测试（14 项：clamp_export_size 常规零回归/恰好等于上限/横竖图等比限幅/双边超限/自定义上限/非法入参兜底/至少 1px/纯函数确定性；view.export_image 默认零回归、集成限幅、放大后限幅；主窗口导出入口完好）
+tests/test_nonfinite_coords.py 脏坐标免疫单元测试（12 项：_finite_point 脏点拒绝/有限点保留、analyze_board 的 bbox/板书量/几何周长对 NaN/inf 免疫、各意图回答与文本快照不含 nan/inf、正常白板零回归）
 tests/test_svg_grid.py        SVG 网格导出同源性测试（13 项：grid_lines_svg 几何对齐/线数/非法步长/空 rect/非法色/线数上限；开关网格零回归与差异、网格线绘制顺序、场景零侵入、PNG/SVG 随网格同源变化、空板网格）
 tests/test_pen_intent.py      笔触/线宽感知答疑测试（16 项：_normalize_width 容错、analyze_board 线宽分布 widths 与自然笔计数 natural_count（仅非橡皮/老文件零回归）、pen 意图关键词与优先级、针对性回答、ask 端到端与通用问题零回归）
 tests/test_background_intent.py 背景主题感知答疑测试（17 项：background_label 三主题翻译/自定义色/非法兜底、background 意图关键词与优先于 color 的优先级、既有意图与通用问题零回归、按主题名作答结合低对比统计、ask 端到端与 stats 结构零侵入）
