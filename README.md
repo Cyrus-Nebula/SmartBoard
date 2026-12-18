@@ -43,6 +43,7 @@ python main.py
   - **书写辅助网格同源修复（新增）**：此前开启网格后，PNG 导出会带上淡淡的参考线（经 `scene.render → drawBackground`），而 SVG 导出完全忽略网格——同一块开了网格的板书，两种导出外观不一致，违背「同源所见即所得」。现 SVG 导出在场景网格开启时，于背景之后、笔迹之前输出**同间距、同颜色**的网格 `<line>`，与 PNG / 屏幕三端一致；网格关闭（默认）时逐字节零回归。实现为纯函数 `grid_lines_svg`（仅标准库 math，含非法步长/空矩形/非法色兜底与线数上限防爆炸），有独立单测覆盖几何对齐、开关差异、PNG/SVG 一致性、绘制顺序与场景零侵入。
 - **荧光笔/橡皮光标环样式一致性修复**：从橡皮擦切到荧光笔再回到画笔后，画笔预览环现在会正确恢复为「实心画笔环」（颜色、直径同步当前画笔），不再残留橡皮的红色虚线样式，避免误导落点与笔宽预判。
 - **载入原子性保护**：载入白板文件时先完整解析并校验全部笔迹，**全部通过后才替换场景内容**。若文件损坏或任一笔迹格式非法，整体载入失败并给出明确提示，且**不会清空正在编辑的当前白板**——杜绝「误载损坏文件导致课堂板书被抹掉且无法撤销恢复」的数据丢失风险（载入前请记得先 `Ctrl+S` 备份）。
+- **载入非有限坐标免疫（崩溃修复，新增）**：Python 的 `json.load` 默认接受 `NaN` / `Infinity` 字面量，外部生成或轻微损坏的白板文件（及草稿）可能带入非有限坐标。此前载入校验只检查「点是否为二元组」等**结构**，不校验**数值**：脏坐标一旦进入 `QGraphicsPathItem.setPath()`，Qt 计算路径包围盒时会**直接段错误崩溃（exit 139）**，未保存板书随之全部丢失。现于解析源头新增纯函数 `validate_stroke_dict` / `_finite_number`，统一校验点坐标、线宽与半宽必须为有限数值（非法抛 `ValueError`），自然接入既有「载入原子性保护」——整批拒绝、当前白板毫发无损，主窗口给出友好提示；含脏数据的草稿同样被安全忽略并自愈清理。正常有限坐标逐值原样保留（int 不转型），序列化逐字节零回归、兼容 Python 3.7。有 24 项 headless 单测覆盖（校验函数 / 载入原子性 / 崩溃防护 / 草稿恢复）。
 - **草稿自动保存与崩溃恢复**：笔迹发生任何变化后，主窗口会由定时器（默认 30s）**自动把当前板面原子写入独立草稿文件**，退出窗口时也会补存一次。万一进程崩溃、断电或误关窗口，下次启动会检测到草稿并提示「是否恢复」，确认后一键还原——与「清空可撤销」「载入原子性」一起构成完整的数据丢失防护链。草稿落盘采用「临时文件 + `os.replace`」原子写，断电也不会留下半截文件；**空板自动清除草稿**避免无意义恢复；损坏/版本不符的草稿被安全忽略并自愈清理，绝不阻断启动。草稿是独立文件，**不改动手动保存的白板文件**，仅复用 `scene.to_dict()` / `load_dict()`，对书写、橡皮、序列化、导出零侵入。草稿位置默认在用户主目录，可用环境变量 `SMARTBOARD_DRAFT_DIR` 覆盖（便于部署自定义 / 测试隔离）。
 - **背景主题切换（白板 / 黑板 / 护眼绿）**：工具栏「背景」提供三种教学常用主题，一键切换（快捷键 `B` 循环）。黑板适合投影对比、护眼绿适合长时间书写；**切换时自动重着色已提交的橡皮笔迹**（橡皮以背景色覆盖擦除，若不同步会在新背景上留下色块），并按背景明暗微调极淡网格线对比度；若当前墨色与新背景对比不足（如白底白笔 / 黑底黑笔），自动换为该主题建议墨色，已有笔迹不受影响。背景随白板文件 `background` 字段持久化（默认白色不写入，老文件逐字节兼容）、草稿恢复与 PNG / SVG 导出同源还原；非法背景色在载入时与其它笔迹一样走原子性校验，整体失败且不丢当前板书。纯增量：默认白色主题下行为与旧版完全一致。
 - **画笔状态可视化**：当前激活颜色高亮，橡皮擦激活时颜色按钮自动降亮。
@@ -125,6 +126,7 @@ QT_QPA_PLATFORM=offscreen python3 tests/test_pen_intent.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_background_intent.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_completeness_intent.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_nonfinite_coords.py
+QT_QPA_PLATFORM=offscreen python3 tests/test_nonfinite_load.py
 ```
 
 一键运行全部测试：
@@ -163,10 +165,11 @@ tests/test_shape_tools.py  几何形状工具测试（23 项：build_shape_path 
 tests/test_shape_square.py 形状工具 Shift 等比例约束测试（15 项：constrain_square_endpoint 等边/四象限/方向无关/零长度兜底/无副作用、端到端矩形→正方形与椭圆→正圆、落笔瞬间锁定修饰键、不按 Shift 零回归、激光互斥、序列化往返/撤销重做/PNG+SVG 导出零侵入）
 tests/test_export_size_limit.py 导出尺寸安全上限测试（14 项：clamp_export_size 常规零回归/恰好等于上限/横竖图等比限幅/双边超限/自定义上限/非法入参兜底/至少 1px/纯函数确定性；view.export_image 默认零回归、集成限幅、放大后限幅；主窗口导出入口完好）
 tests/test_nonfinite_coords.py 脏坐标免疫单元测试（12 项：_finite_point 脏点拒绝/有限点保留、analyze_board 的 bbox/板书量/几何周长对 NaN/inf 免疫、各意图回答与文本快照不含 nan/inf、正常白板零回归）
+tests/test_nonfinite_load.py   载入非有限坐标免疫测试（24 项：validate_stroke_dict 纯函数有限值零回归/NaN±inf/非数值/半宽拒绝/不修改入参、载入原子性与不半途挂入、脏文件不再段错误崩溃且合法文件可渲染、损坏草稿安全忽略与自愈清理）
 tests/test_svg_grid.py        SVG 网格导出同源性测试（13 项：grid_lines_svg 几何对齐/线数/非法步长/空 rect/非法色/线数上限；开关网格零回归与差异、网格线绘制顺序、场景零侵入、PNG/SVG 随网格同源变化、空板网格）
 tests/test_pen_intent.py      笔触/线宽感知答疑测试（16 项：_normalize_width 容错、analyze_board 线宽分布 widths 与自然笔计数 natural_count（仅非橡皮/老文件零回归）、pen 意图关键词与优先级、针对性回答、ask 端到端与通用问题零回归）
 tests/test_background_intent.py 背景主题感知答疑测试（17 项：background_label 三主题翻译/自定义色/非法兜底、background 意图关键词与优先于 color 的优先级、既有意图与通用问题零回归、按主题名作答结合低对比统计、ask 端到端与 stats 结构零侵入）
 tests/test_completeness_intent.py 板书完整性自查测试（21 项：completeness_check 的已具备/待补充清单、要素齐全/稀疏板书、低对比提醒、空板与非 dict/非法字段/NaN 兜底、±inf 墨迹长度按缺失处理、低对比字段为 inf 安全兜底、不修改入参与确定性；classify_question 关键词命中与既有 11 类意图/general 零回归；answer_for_intent 针对回答与空板兜底；ask 端到端针对性追加、通用问题逐字零回归、stats 结构零污染）
 ```
 
-全量 headless 测试共 **510 项**全部通过（`QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q`）。退出阶段偶发的 `bool_dealloc` 为当前 offscreen + C 扩展环境的已知终析告警，不影响测试结果（进程退出码 0）。
+全量 headless 测试共 **546 项**全部通过（`QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q`）。退出阶段偶发的 `bool_dealloc` 为当前 offscreen + C 扩展环境的已知终析告警，不影响测试结果（进程退出码 0）。

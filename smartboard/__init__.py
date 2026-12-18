@@ -11,6 +11,7 @@ from .whiteboard import (
     simplify_with_meta,
     remove_spikes,
     remove_spikes_with_meta,
+    validate_stroke_dict,
     HL_ALPHA,
 )
 from .svg_export import scene_to_svg, path_to_d
@@ -35,5 +36,6 @@ __all__ = [
     "simplify_with_meta",
     "remove_spikes",
     "remove_spikes_with_meta",
+    "validate_stroke_dict",
     "HL_ALPHA",
 ]

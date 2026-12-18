@@ -570,6 +570,81 @@ def simplify_with_meta(points, meta, epsilon=SIMPLIFY_EPSILON):
 
 
 # ---------------------------------------------------------------------------
+# 载入数值校验：非有限坐标（NaN / ±inf）免疫
+#
+# Python 的 json.load 默认接受 NaN / Infinity 字面量，外部生成或轻微损坏的
+# 白板文件可能带入非有限坐标。若这些坐标直接进入 Stroke → QGraphicsPathItem，
+# Qt 在计算路径包围盒时会**段错误崩溃（exit 139）**，整块板书连同未保存内容
+# 一起丢失——比「载入失败」严重得多。既有的 load_dict 原子性保护只校验结构
+# （点是否为二元组），不校验数值，挡不住这一类脏数据。
+#
+# 这里在「构造 Stroke / 挂载场景之前」统一解析校验所有数值，非有限值抛
+# ValueError，由 load_dict 的原子性保护捕获：整批拒绝、当前白板毫发无损，
+# 主窗口 _load / restore_draft 已捕获 ValueError 并给出友好提示。
+#
+# 纯标准库实现、不修改入参、兼容 Python 3.7；对正常有限坐标逐值原样保留
+# （int 仍是 int、float 仍是 float），序列化逐字节零回归。
+# ---------------------------------------------------------------------------
+
+def _finite_number(value, label="数值"):
+    """把 value 归一为有限数值（int 保留 int，其余转 float）；非法抛 ValueError。"""
+    if isinstance(value, bool):
+        raise ValueError("%s不是有效数值" % label)
+    if isinstance(value, int):
+        return value  # Python int 恒为有限值，原样保留（保证序列化零回归）
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("%s不是有效数值" % label)
+    if math.isnan(f) or math.isinf(f):
+        raise ValueError("%s不是有限数值" % label)
+    return f
+
+
+def validate_stroke_dict(d):
+    """校验并规范化一条笔迹 dict；任何非有限数值抛 ValueError。
+
+    校验项：points 的二元组结构及 x/y、width、half_widths（若存在）全部有限。
+    返回规范化后的新 dict（points / half_widths 为有限数值列表），不修改入参。
+    长度不匹配的 half_widths 按旧行为忽略（退化为固定宽度），但其中的非有限值
+    仍会被拒绝，杜绝任何非有限数流入场景。纯标准库，兼容 Python 3.7。
+    """
+    if not isinstance(d, dict):
+        raise ValueError("笔迹不是 JSON 对象")
+    raw_points = d.get("points", [])
+    if not isinstance(raw_points, (list, tuple)):
+        raise ValueError("points 应为数组")
+    points = []
+    for i, p in enumerate(raw_points):
+        if not isinstance(p, (list, tuple)) or len(p) != 2:
+            raise ValueError("第 %d 个点不是二元组" % (i + 1))
+        points.append([
+            _finite_number(p[0], "第 %d 个点的 x 坐标" % (i + 1)),
+            _finite_number(p[1], "第 %d 个点的 y 坐标" % (i + 1)),
+        ])
+    width = int(_finite_number(d.get("width", 4), "线宽"))
+    result = {
+        "color": d.get("color", "#000000"),
+        "width": width,
+        "eraser": d.get("eraser", False),
+        "points": points,
+        "highlighter": d.get("highlighter", False),
+        "shape": d.get("shape"),
+    }
+    raw_hw = d.get("half_widths")
+    if raw_hw is not None:
+        if not isinstance(raw_hw, (list, tuple)):
+            raise ValueError("half_widths 应为数组")
+        half_widths = [
+            _finite_number(h, "第 %d 个半宽" % (i + 1))
+            for i, h in enumerate(raw_hw)
+        ]
+        if len(half_widths) == len(points):
+            result["half_widths"] = half_widths
+    return result
+
+
+# ---------------------------------------------------------------------------
 # 笔迹数据模型
 # ---------------------------------------------------------------------------
 
@@ -638,18 +713,20 @@ class Stroke:
 
     @classmethod
     def from_dict(cls, d):
-        pts = [QPointF(x, y) for x, y in d.get("points", [])]
+        # 统一数值校验：NaN / ±inf 等非有限坐标在这里被拒绝（ValueError），
+        # 由 load_dict 的原子性保护捕获为「载入失败」，避免脏坐标进入 Qt 路径
+        # 触发段错误崩溃。正常有限坐标逐值原样保留，零回归。
+        d = validate_stroke_dict(d)
+        pts = [QPointF(x, y) for x, y in d["points"]]
         hw = d.get("half_widths")
-        if hw:
-            hw = [float(x) for x in hw]
         return cls(
-            d.get("color", "#000000"),
-            d.get("width", 4),
+            d["color"],
+            d["width"],
             pts,
-            d.get("eraser", False),
+            d["eraser"],
             half_widths=hw,
-            highlighter=d.get("highlighter", False),
-            shape=d.get("shape"),
+            highlighter=d["highlighter"],
+            shape=d["shape"],
         )
 
 
