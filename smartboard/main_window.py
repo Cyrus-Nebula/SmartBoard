@@ -20,6 +20,93 @@ from .autosave import DraftManager, DEFAULT_INTERVAL_MS
 _PALETTE = ["#1A1A1A", "#E53935", "#1E88E5", "#43A047", "#FB8C00", "#8E24AA"]
 
 
+# ---------------------------------------------------------------------------
+# 课堂快捷键 / 操作速查（单一数据源）
+#
+# 代码体检发现：软件已有 17 个键盘快捷键与多种鼠标手势，但仅在 README 与一处
+# 很长的 tooltip 中出现，课堂上教师远离电脑、无法查阅文档时无从发现。这里把
+# 所有快捷操作集中为一份数据，既供 F1 / 工具栏「帮助」弹窗展示，又保持与
+# _install_shortcuts 中的绑定一一对应。数据本身是常量，渲染函数为纯函数，
+# 不依赖 Qt 事件循环，便于 headless 单测；对既有书写/AI/导出零侵入。
+# ---------------------------------------------------------------------------
+
+SHORTCUT_GROUPS = (
+    ("书写与编辑", (
+        ("左键拖动", "自由书写（先选颜色与线宽）"),
+        ("Shift + 左键拖动", "规整直线，方向吸附 45°"),
+        ("右键点击", "精确删除命中的整条笔迹"),
+        ("中键拖动", "平移画布"),
+        ("滚轮", "以光标为锚点缩放"),
+        ("Ctrl + Z", "撤销（清空可整批撤销）"),
+        ("Ctrl + Shift + Z / Ctrl + Y", "重做"),
+        ("Ctrl + L", "清空板面（可撤销）"),
+    )),
+    ("工具切换", (
+        ("E", "橡皮擦开关"),
+        ("H", "荧光笔（高亮）开关"),
+        ("R", "矩形工具（拖出规整矩形）"),
+        ("O", "椭圆工具（拖出规整椭圆）"),
+        ("G", "书写辅助网格开关"),
+        ("L", "激光笔开关（不留笔迹）"),
+        ("B", "循环切换背景主题"),
+    )),
+    ("视图与文件", (
+        ("Ctrl + +", "放大"),
+        ("Ctrl + -", "缩小"),
+        ("Ctrl + 0", "复位视图"),
+        ("Ctrl + F", "适应内容（一键总览板书）"),
+        ("Ctrl + S", "保存白板"),
+        ("Ctrl + O", "载入白板"),
+        ("F1", "打开本速查帮助"),
+    )),
+    ("课堂操作提示", (
+        ("矩形/椭圆 + Shift", "拖拽时画正方形 / 正圆"),
+        ("切换背景", "画笔色自动反相，保证投影可辨"),
+        ("自然笔", "工具栏开关：笔迹随书写速度变粗细"),
+        ("AI 答疑", "可问「总结 / 图形 / 颜色 / 线宽 / 布局 / 看不清」等"),
+    )),
+)
+
+
+def shortcut_help_text(groups=SHORTCUT_GROUPS):
+    """把快捷键数据渲染为纯文本速查（纯函数，无 GUI 依赖，兼容 Python 3.7）。
+
+    - 默认渲染模块级 SHORTCUT_GROUPS；可传入自定义分组便于单测；
+    - 每组标题独占一行，条目按「键位 + 说明」两列对齐，便于投影阅读；
+    - 非法入参（None / 非序列 / 元素结构异常）一律安全跳过，绝不抛异常；
+    - 不修改任何入参，确定性输出，便于端到端比对「文档与实际绑定一致」。
+    """
+    lines = ["智学白板 SmartBoard —— 快捷键与课堂操作速查", ""]
+    if not groups or not isinstance(groups, (list, tuple)):
+        return "\n".join(lines).rstrip()
+    try:
+        iterator = iter(groups)
+    except TypeError:
+        return "\n".join(lines).rstrip()
+    for group in iterator:
+        if not (isinstance(group, (list, tuple)) and len(group) == 2):
+            continue
+        title, items = group
+        lines.append("【%s】" % title)
+        if not isinstance(items, (list, tuple)) or not items:
+            lines.append("  （暂无）")
+            lines.append("")
+            continue
+        valid = [
+            (k, d) for k, d in items
+            if isinstance(k, str) and isinstance(d, str)
+        ]
+        if not valid:
+            lines.append("  （暂无）")
+            lines.append("")
+            continue
+        width = max(len(k) for k, _ in valid)
+        for key, desc in valid:
+            lines.append("  %-*s  %s" % (width, key, desc))
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, parent=None):
         super(MainWindow, self).__init__(parent)
@@ -197,6 +284,11 @@ class MainWindow(QMainWindow):
         # AI 教学联动：将当前白板内容作为上下文，向 AI 提问
         self._add_action(tb, "AI 答疑", self._ask_ai)
 
+        tb.addSeparator()
+
+        # 帮助：课堂上随时查看快捷键与操作速查（F1 同效），无需查阅外部文档
+        self._add_action(tb, "帮助", self._show_shortcut_help)
+
     def _build_statusbar(self):
         """在底部状态栏常驻一块「实时状态」标签，反映当前工具与白板概况。
 
@@ -301,6 +393,7 @@ class MainWindow(QMainWindow):
         add("B", self._cycle_background)                 # 背景主题循环切换
         add("R", lambda: self._toggle_rect(not self._rect_act.isChecked()))  # 矩形工具
         add("O", lambda: self._toggle_ellipse(not self._ellipse_act.isChecked()))  # 椭圆工具
+        add("F1", self._show_shortcut_help)             # 课堂快捷键/操作速查
 
     # -- 状态联动 --
     def _refresh_color_buttons(self):
@@ -636,6 +729,14 @@ class MainWindow(QMainWindow):
             return
         if not ok:
             QMessageBox.warning(self, "导出失败", "图片保存失败，请检查路径与权限。")
+
+    def _show_shortcut_help(self):
+        """F1 / 工具栏「帮助」：弹出快捷键与课堂操作速查。
+
+        纯展示：只读取 SHORTCUT_GROUPS 生成文本，不触碰笔迹、工具、视图或 AI 状态，
+        因此对既有功能零侵入。headless 测试可 monkeypatch QMessageBox.information 捕获文本。
+        """
+        QMessageBox.information(self, "快捷键帮助", shortcut_help_text())
 
     def _ask_ai(self):
         """AI 教学联动入口：取当前白板快照作为上下文，向 AI 提问并展示答疑。"""
