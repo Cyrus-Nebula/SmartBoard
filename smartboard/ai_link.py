@@ -501,6 +501,14 @@ _QUESTION_INTENTS = (
     # 关键词刻意避开上面所有已占用词与 general 兜底问题（如「这道题怎么讲」）。
     ("completeness", ("完整", "完整性", "要素", "自查", "齐全", "缺什么", "还缺",
                       "漏了", "漏掉", "到位", "够不够全面", "全不全", "够全面")),
+    # 投影就绪度：教师问「这块板能不能投影 / 后排看不看得清 / 投屏到大屏效果」。
+    # 与 contrast（看不清 / 太淡 / 对比度）刻意区分：这里问的是「整体能不能拿去
+    # 投影」的综合判断，关键词聚焦投影场景与「看/清晰吗」的疑问句；「投影看不清
+    # 怎么办」仍由 contrast 的「看不清」先命中（contrast 排在前面），零回归。
+    # 放在最后（最低优先级），含「图形 / 颜色 / 总结 / 完整」等更具体词的问题
+    # 仍归原意图。
+    ("projection", ("投影", "投屏", "大屏", "后排", "教室", "清晰吗", "看得清吗",
+                    "看得清楚吗", "看得到吗", "能投吗")),
 )
 
 
@@ -648,11 +656,94 @@ def completeness_check(stats):
     return text
 
 
+# ---------------------------------------------------------------------------
+# 投影就绪度自查（projection intent）
+#
+# 课堂痛点：教师讲完一板板书后，最常问的不是「用了几种颜色」「写了多少条」，
+# 而是「这块板拿到教室能投影看清吗 / 后排学生看得清吗 / 投到大屏上效果如何」。
+# 这类问题此前全部落入 general 兜底，只得到一段千篇一律的板面统计，答非所问。
+# 而 analyze_board 其实早已采集了回答它所需的全部信号：背景主题、低对比笔迹
+# 数、bbox 版面比例、颜色数量——只是没有被组织成一句「能不能投影」的结论。
+#
+# 本函数把这些既有统计综合成一句可执行的投影就绪度结论：
+# - 背景主题（白板 / 黑板 / 护眼绿 / 自定义）经 background_label 翻译；
+# - 低对比笔迹（low_contrast）是「后排看不清」的直接风险，优先播报；
+# - bbox 横纵比给出「横向铺开超投影范围 / 纵向铺开需滚动」的版面提醒；
+# - 颜色过多给出「后排辨识困难」的克制提醒（>= 5 种才提示，避免噪音）。
+#
+# 设计约束：纯标准库、无 GUI 依赖、兼容 Python 3.7；只读 stats、不修改入参、
+# 确定性；空板 / 非 dict / 非法字段 / NaN·inf 一律安全兜底，绝不抛异常；
+# 不改变 analyze_board 的 stats 结构与远程请求，仅增强本地答疑文本。
+# ---------------------------------------------------------------------------
+
+# 触发「配色过多」提醒的颜色数下限（含）：常规教学 2~4 色属正常分层，不打扰。
+PROJECTION_MAX_COLORS = 5
+# bbox 横纵比超过该值视为「偏横向铺开」，低于其倒数视为「偏纵向铺开」。
+PROJECTION_WIDE_RATIO = 2.5
+
+
+def projection_readiness(stats):
+    """依据 analyze_board 统计生成「投影就绪度」一句结论（纯函数）。
+
+    - stats 非 dict / 空板：返回安全兜底句，不抛异常；
+    - background 经 background_label 翻译为教师熟悉的主题名（非法回退白板）；
+    - low_contrast 非法（非数值 / NaN / inf / 负数）按 0 处理；
+    - bbox 非法（非 dict / 非数值 / NaN / inf / 非正尺寸）时跳过版面提醒；
+    - colors 非 dict 时跳过配色提醒；
+    - 只读 stats、不修改入参，确定性输出，便于独立单测。
+    """
+    if not isinstance(stats, dict) or not stats or stats.get("empty"):
+        return "当前白板为空，暂无板书可评估投影效果，建议先书写内容。"
+
+    bg = stats.get("background", DEFAULT_BACKGROUND)
+    label = background_label(bg)
+    bg_desc = label if label.startswith("自定义") else (label + "背景")
+
+    try:
+        low = int(stats.get("low_contrast", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        low = 0
+    if low < 0:
+        low = 0
+
+    if low > 0:
+        text = ("投影就绪度：当前为%s，检测到 %d 条笔迹与背景对比度偏低，"
+                "投影到教室后排可能看不清；建议切换背景主题，"
+                "或把这些笔迹改成与背景反差更大的颜色。" % (bg_desc, low))
+    else:
+        text = ("投影就绪度：当前为%s，未发现明显低对比的笔迹，"
+                "正常投影下应可清晰辨认。" % bg_desc)
+
+    # 版面比例提醒：横纵比过大（横向铺开）注意超出投影范围，过小（纵向铺开）
+    # 注意下方内容需滚动；比例均衡时不打扰（零噪音）。
+    bbox = stats.get("bbox")
+    if isinstance(bbox, dict):
+        try:
+            w = float(bbox.get("w", 0.0))
+            h = float(bbox.get("h", 0.0))
+        except (TypeError, ValueError, OverflowError):
+            w = h = 0.0
+        if (math.isfinite(w) and math.isfinite(h) and w > 0.0 and h > 0.0):
+            ratio = w / h
+            if ratio >= PROJECTION_WIDE_RATIO:
+                text += " 版面偏横向铺开，注意右侧内容是否超出投影范围。"
+            elif ratio <= (1.0 / PROJECTION_WIDE_RATIO):
+                text += " 版面偏纵向铺开，讲解到下方时记得滚动或缩小视图。"
+
+    # 配色过多提醒：仅当 >= 下限且 colors 为 dict 时附加，避免对常规分层打扰。
+    colors = stats.get("colors", {}) or {}
+    if isinstance(colors, dict) and len(colors) >= PROJECTION_MAX_COLORS:
+        text += " 用了 %d 种颜色，后排可能不易区分，建议控制配色数量。" % len(colors)
+
+    return text
+
+
 def answer_for_intent(intent, stats):
     """按意图与板面统计生成一句针对性回答；无需回答时返回 None。
 
     支持的意图：count / background / color / pen / shape / highlight / eraser /
-    contrast / amount / layout / completeness（板书完整性自查）/ summary。
+    contrast / amount / layout / completeness（板书完整性自查）/ projection
+    （投影就绪度自查）/ summary。
     stats 来自 analyze_board。返回 None 时调用方保持既有回答行为，确保老问题
     （含无法识别的提问）逐字不变、零回归。纯逻辑、确定性、无 GUI 依赖。
     """
@@ -761,6 +852,9 @@ def answer_for_intent(intent, stats):
 
     if intent == "completeness":
         return completeness_check(stats)
+
+    if intent == "projection":
+        return projection_readiness(stats)
 
     if intent == "summary":
         text = "这块板书共 %d 条内容（笔迹 %d 条" % (total, normal)

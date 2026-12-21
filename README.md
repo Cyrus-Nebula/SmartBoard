@@ -65,6 +65,7 @@ python main.py
     - **笔触/线宽感知答疑（新增）**：教师问「用了多粗的笔 / 线宽是多少 / 笔触粗细 / 用了几处自然笔」此前会被判为通用问题、答非所问。现 `analyze_board` 新增 `widths`（各线宽出现条数，仅非橡皮笔迹）与 `natural_count`（速度感知变宽的自然笔条数）两个统计维度，新增纯函数 `_normalize_width` 统一归一线宽（int/float/数字字符串→正整数，非法值跳过）；`pen` 意图据此汇报「用了几种线宽、最常用线宽、是否用了自然笔」。纯标准库、无 GUI 依赖、兼容 Python 3.7；关键词与 `color`/`shape`/`layout`/`count`/`eraser` 无冲突，无法识别的问题与老白板文件（无 `half_widths`）逐字零回归，16 项独立单测覆盖。
   - **背景主题感知答疑（新增）**：教师问「背景是什么颜色 / 用的是黑板还是白板 / 护眼绿主题」此前会被判为通用问题、答非所问——尽管 `analyze_board` 早已统计 `background` 字段。现新增 `background` 意图（关键词「背景 / 底色 / 黑板 / 护眼绿」，刻意排在 `color` 之前，避免「背景是什么颜色」被配色意图抢答；不含「白板 / 主题 / 看不清」等泛词以避开条数、总结、对比度提问），由纯函数 `background_label` 把背景色翻译为教师熟悉的主题名（白板 / 黑板 / 护眼绿，自定义色回退 hex），并结合既有 `low_contrast` 统计给出可读性建议（如黑板下深色旧笔迹看不清时提示换背景或换高对比墨色）。不改 `analyze_board` / `stats` 结构 / 远程请求 / 界面，通用问题逐字零回归；纯标准库、无 GUI 依赖、兼容 Python 3.7，17 项独立单测覆盖。
   - **板书完整性自查（新增）**：教师问「这块板书完整吗 / 教学要素齐全吗 / 还缺什么 / 讲解到位吗」此前会被判为通用问题、只得到千篇一律的板面统计，答非所问。现新增 `completeness` 意图（关键词「完整 / 要素 / 自查 / 齐全 / 还缺 / 漏了 / 到位」等，置于意图表末尾作最低优先级，含「图形 / 颜色 / 总结」等更具体词的问题仍归原意图），由纯函数 `completeness_check` 把零散统计组织成教师用得上的**「已具备 / 待补充」教学要素清单**：逐项检查板书主体、几何图示、重点高亮、多色分层、易错点标注（橡皮修正为加分项），并对缺失项给出可执行动作（如「用 R/O 画示意图」「用 H 高亮结论」），低对比笔迹另附投影前可读性提醒。区别于 `summary` 的平铺统计，本能力聚焦「讲解是否完整、学生能否跟上」，把 AI 从「统计复述」升级为「教学质检助手」。只读 `analyze_board` 既有字段、不改 `stats` 结构 / 远程请求 / 界面；空板与非法字段安全兜底、NaN 按缺失处理、不修改入参、确定性；通用问题与既有 11 类意图逐字零回归。纯标准库、无 GUI 依赖、兼容 Python 3.7，21 项独立单测覆盖（含 NaN/inf 非有限值容错）。
+  - **投影就绪度自查（新增）**：教师问「这块板书适合投影吗 / 后排看得清吗 / 投屏到大屏效果如何」此前一律落入通用兜底，只得到千篇一律的板面统计——而 `analyze_board` 早已采集了回答它所需的全部信号（背景主题、低对比笔迹、bbox 版面比例、颜色数量），只是没被组织成一句「能不能投影」的结论。现新增 `projection` 意图（关键词「投影 / 投屏 / 大屏 / 后排 / 教室 / 清晰吗 / 看得清吗」等，置于意图表末尾作最低优先级；「投影看不清怎么办」仍由 `contrast` 的「看不清」先命中、零回归），由纯函数 `projection_readiness` 综合既有字段给出**一句可执行的投影就绪度结论**：翻译背景主题、优先播报低对比笔迹（后排看不清的直接风险）、bbox 横纵比过大/过小给出「超出投影范围 / 需滚动」提醒、配色过多（≥5 种）克制提醒。只读 `analyze_board` 既有字段、不改 `stats` 结构 / 远程请求 / 界面；空板 / 非 dict / 非法字段 / NaN·inf 一律安全兜底，不修改入参、确定性；通用问题与既有 12 类意图逐字零回归。纯标准库、无 GUI 依赖、兼容 Python 3.7，26 项独立单测覆盖（含 NaN/inf 非有限值容错）。
 - **可见内容感知的「适应内容 / 导出图片」**：`适应内容`（`Ctrl+F`）与`导出图片`现在只根据**真实板书**计算内容边界，**橡皮擦笔迹不再撑大画面**。橡皮擦以背景色覆盖、本身不产生可见墨迹，旧实现把它计入 `itemsBoundingRect()` 后，教师在空白处随手一擦就会让板书被缩到角落、导出的 PNG 凭空多出大片留白。修复后边界口径与旧实现完全一致（同一套 Qt 场景包围盒），仅多一层「排除橡皮擦」过滤：无橡皮擦时结果逐像素相同，对既有书写/序列化零侵入；整板只剩橡皮擦（等同空白板）时自动回退默认画布 / 复位视图。
 - **书写辅助网格**：工具栏「网格」按钮（或快捷键 `G`）可叠加一层极淡的参考线，帮助教师保持书写水平、对齐图形与公式，尤其适合投影授课。网格画在场景背景层，因此视图与 PNG 导出均「所见即所得」地包含它；**默认关闭**，对既有书写、橡皮擦、序列化与导出管线零侵入。
 - **键盘快捷键**：为常用操作提供快捷键，书写过程中无需切换鼠标即可撤销/重做/清空/切换橡皮擦（见下方列表）。
@@ -127,6 +128,7 @@ QT_QPA_PLATFORM=offscreen python3 tests/test_spike_filter.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_pen_intent.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_background_intent.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_completeness_intent.py
+QT_QPA_PLATFORM=offscreen python3 tests/test_projection_intent.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_nonfinite_coords.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_nonfinite_load.py
 ```
@@ -172,7 +174,8 @@ tests/test_svg_grid.py        SVG 网格导出同源性测试（13 项：grid_li
 tests/test_pen_intent.py      笔触/线宽感知答疑测试（16 项：_normalize_width 容错、analyze_board 线宽分布 widths 与自然笔计数 natural_count（仅非橡皮/老文件零回归）、pen 意图关键词与优先级、针对性回答、ask 端到端与通用问题零回归）
 tests/test_background_intent.py 背景主题感知答疑测试（17 项：background_label 三主题翻译/自定义色/非法兜底、background 意图关键词与优先于 color 的优先级、既有意图与通用问题零回归、按主题名作答结合低对比统计、ask 端到端与 stats 结构零侵入）
 tests/test_completeness_intent.py 板书完整性自查测试（21 项：completeness_check 的已具备/待补充清单、要素齐全/稀疏板书、低对比提醒、空板与非 dict/非法字段/NaN 兜底、±inf 墨迹长度按缺失处理、低对比字段为 inf 安全兜底、不修改入参与确定性；classify_question 关键词命中与既有 11 类意图/general 零回归；answer_for_intent 针对回答与空板兜底；ask 端到端针对性追加、通用问题逐字零回归、stats 结构零污染）
+tests/test_projection_intent.py 投影就绪度自查测试（26 项：projection_readiness 背景主题翻译/低对比优先播报/横纵版面提醒/配色过多提醒/空板与非 dict/非法字段 NaN·inf 兜底/不修改入参/确定性；classify_question 投影关键词命中与 contrast 优先级及既有 12 类意图零回归；answer_for_intent 分支与空板兜底；ask 端到端针对性追加、通用问题与既有意图逐字零回归、stats 结构零污染）
 tests/test_shortcut_help.py 课堂快捷键/操作速查测试（9 项：shortcut_help_text 纯函数分组/全键位/两列对齐/确定性/无副作用/非法入参兜底；主窗口 F1 与工具栏「帮助」弹出完整文本、文档与实际 QShortcut 绑定一致防漂移、弹出帮助零侵入）
 ```
 
-全量 headless 测试共 **546 项**全部通过（`QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q`）。退出阶段偶发的 `bool_dealloc` 为当前 offscreen + C 扩展环境的已知终析告警，不影响测试结果（进程退出码 0）。
+全量 headless 测试共 **581 项**全部通过（`QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q`）。退出阶段偶发的 `bool_dealloc` 为当前 offscreen + C 扩展环境的已知终析告警，不影响测试结果（进程退出码 0）。
