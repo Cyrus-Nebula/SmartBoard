@@ -85,6 +85,37 @@ def clamp_zoom_factor(current_scale, factor,
     return max(lo / cur, min(hi / cur, effective))
 
 
+def clamp_view_scale(scale, min_scale=MIN_ZOOM_SCALE, max_scale=MAX_ZOOM_SCALE):
+    """把「目标绝对视图缩放」夹到 [min_scale, max_scale] 软边界内（纯函数，兼容 3.7）。
+
+    与 clamp_zoom_factor（限制「一次缩放倍率」）互补：本函数限制「缩放后的绝对比例」，
+    供 fit_to_content 这种一次性确定目标缩放的入口使用，使所有缩放入口统一受
+    [10%, 800%] 约束，防止变换矩阵数值膨胀 / 板书缩成看不见的点。
+
+    - 目标落在区间内：原样返回（逐位零回归）；
+    - 越界：夹到相应边界；
+    - 非法入参（None / 非数值 / NaN / inf / <=0）安全回退为 1.0；
+    - 非法边界回退到模块默认常量，绝不抛异常。
+
+    仅用标准库 math + 基础运算，无 Qt / GUI 依赖，可独立单元验证。
+    """
+    try:
+        s = float(scale)
+    except (TypeError, ValueError):
+        return 1.0
+    if s <= 0.0 or math.isnan(s) or math.isinf(s):
+        return 1.0
+    try:
+        lo = float(min_scale)
+        hi = float(max_scale)
+    except (TypeError, ValueError):
+        lo, hi = MIN_ZOOM_SCALE, MAX_ZOOM_SCALE
+    if (lo <= 0.0 or hi <= lo or math.isnan(lo) or math.isnan(hi)
+            or math.isinf(lo) or math.isinf(hi)):
+        lo, hi = MIN_ZOOM_SCALE, MAX_ZOOM_SCALE
+    return max(lo, min(hi, s))
+
+
 class WhiteboardView(QGraphicsView):
     """把鼠标轨迹实时采集为 Stroke，并在抬起时提交到场景。"""
 
@@ -223,6 +254,18 @@ class WhiteboardView(QGraphicsView):
         # KeepAspectRatio 保证总览时不拉伸变形；fitInView 会改写变换矩阵，
         # 触发 transformChanged 信号（主窗口据此刷新状态栏缩放百分比），并同步预览环。
         self.fitInView(rect, Qt.KeepAspectRatio)
+        # 缩放软边界闭环：fitInView 按内容大小一次性确定目标缩放，会绕过滚轮 /
+        # Ctrl+± 的 clamp_zoom_factor——板书很小时可被放大到几十倍（变换矩阵数值
+        # 膨胀、细节失真），板书极大时可被缩到 10% 以下（板书缩成看不见的点）。
+        # 常规范围（[10%, 800%]）内完全沿用 fitInView 结果，逐位零回归；仅越界时
+        # 把绝对缩放夹到边界并以内容中心对齐，使所有缩放入口口径一致。
+        scale = self.transform().m11()
+        clamped = clamp_view_scale(scale)
+        if clamped != scale:
+            transform = QTransform()
+            transform.scale(clamped, clamped)
+            self.setTransform(transform)
+            self.centerOn(rect.center())
         self._sync_cursor()
 
     def wheelEvent(self, event):
