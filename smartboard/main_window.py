@@ -6,7 +6,7 @@
 import json
 import os
 
-from PySide6.QtCore import Qt, QSize, QTimer
+from PySide6.QtCore import Qt, QSize, QTimer, QObject, QRunnable, QThreadPool, Signal
 from PySide6.QtGui import QColor, QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QMainWindow, QToolBar, QPushButton, QSlider, QFileDialog, QMessageBox, QWidget, QLabel,
@@ -107,6 +107,48 @@ def shortcut_help_text(groups=SHORTCUT_GROUPS):
     return "\n".join(lines).rstrip()
 
 
+# ---------------------------------------------------------------------------
+# AI 答疑异步执行（界面不卡顿）
+#
+# 代码体检发现：MainWindow._ask_ai 原先同步调用 AITeacher.ask，一旦配置了
+# SMARTBOARD_AI_ENDPOINT 接入远程大模型，urllib 请求最长阻塞 8 秒（DNS/网络
+# 异常时更久），期间主窗口完全无响应，教师无法继续书写/擦除，也没有「正在
+# 提问」反馈，容易重复点击叠加多个弹窗。这里用 Qt 线程池把 ask 放到后台，
+# 结果经信号回到主线程展示；默认本地答疑与既有 AITeacher.ask 逻辑零改动。
+# ---------------------------------------------------------------------------
+
+class _AISignals(QObject):
+    """跨线程回传 AI 答疑结果（Qt 自动以 QueuedConnection 投递到主线程）。"""
+
+    answerReady = Signal(str)
+
+
+class _AITask(QRunnable):
+    """在 QThreadPool 中执行一次 AITeacher.ask，并把文本答案经信号回传。
+
+    只读取纯 Python 参数与 AITeacher（无 GUI 调用），线程安全；任何异常都
+    转为降级文案回传，绝不静默失败或让工作线程抛出未捕获异常。
+    """
+
+    def __init__(self, teacher, question, context, board, signals):
+        super(_AITask, self).__init__()
+        self.setAutoDelete(True)
+        self._teacher = teacher
+        self._question = question
+        self._context = context
+        self._board = board
+        self._signals = signals
+
+    def run(self):
+        try:
+            answer = self._teacher.ask(
+                self._question, self._context, board=self._board
+            )
+        except Exception as exc:  # noqa: BLE001 —— 工作线程兜底，绝不让界面永久等待
+            answer = "[AI 答疑异常，请重试：%s]" % (str(exc) or exc.__class__.__name__)
+        self._signals.answerReady.emit(answer)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, parent=None):
         super(MainWindow, self).__init__(parent)
@@ -122,6 +164,9 @@ class MainWindow(QMainWindow):
 
         # AI 教学联动：默认本地答疑，可经环境变量接入远程后端
         self._ai = AITeacher()
+        # 进行中的 AI 异步任务（task, signals, context）；既保活 Python 对象，
+        # 又用于在结果回传前防重复点击、窗口关闭时断开信号回调。
+        self._ai_pending = None
 
         # 当前激活画笔颜色（用于工具栏高亮），默认取调色板第一色
         self._active_color = _PALETTE[0]
@@ -281,8 +326,8 @@ class MainWindow(QMainWindow):
 
         tb.addSeparator()
 
-        # AI 教学联动：将当前白板内容作为上下文，向 AI 提问
-        self._add_action(tb, "AI 答疑", self._ask_ai)
+        # AI 教学联动：将当前白板内容作为上下文，向 AI 提问（后台线程执行）
+        self._ai_act = self._add_action(tb, "AI 答疑", self._ask_ai)
 
         tb.addSeparator()
 
@@ -647,6 +692,11 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         """退出前补一次自动保存，覆盖「未到定时器触发就关闭窗口」的场景。"""
+        # AI 后台任务仍在跑时断开结果槽，避免窗口销毁后仍弹窗打断退出；
+        # 工作线程由全局线程池自行跑完并释放，不阻塞窗口关闭。
+        if self._ai_pending is not None:
+            self._ai_pending[1].answerReady.disconnect(self._on_ai_answer)
+            self._ai_pending = None
         try:
             self._autosave_draft()
         except Exception:  # noqa: BLE001 —— 退出路径守卫，绝不让保存异常阻碍关闭
@@ -739,16 +789,50 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "快捷键帮助", shortcut_help_text())
 
     def _ask_ai(self):
-        """AI 教学联动入口：取当前白板快照作为上下文，向 AI 提问并展示答疑。"""
+        """AI 教学联动入口：后台线程提问、主线程展示答疑，不阻塞课堂书写。
+
+        配置 SMARTBOARD_AI_ENDPOINT 时远程请求最长可阻塞数秒；放进 QThreadPool
+        后主窗口保持可书写/可交互，期间禁用本动作并显示状态栏提示，避免教师
+        误以为无响应而重复点击。默认本地答疑内容逐字不变（零回归）。
+        仍同时传入结构化白板，使本地答疑「板面感知」、远程请求带上 stats 上下文。
+        """
         from PySide6.QtWidgets import QInputDialog
 
         question, ok = QInputDialog.getText(self, "AI 教学答疑", "请输入你的问题：")
         if not ok or not question.strip():
             return
+        question = question.strip()
         board_dict = self.board.scene().to_dict()
         context = board_dict_to_text(board_dict)
-        # 同时传入结构化白板，使本地答疑「板面感知」、远程请求带上 stats 上下文
-        answer = self._ai.ask(question.strip(), context, board=board_dict)
+
+        self._ai_act.setEnabled(False)
+        self.statusBar().showMessage("正在向 AI 提问…")
+        signals = _AISignals()
+        signals.answerReady.connect(self._on_ai_answer)
+        task = _AITask(self._ai, question, context, board_dict, signals)
+        self._ai_pending = (task, signals, context)
+        try:
+            # QThreadPool.start 在 Qt 5/6 中返回 void（PySide6 为 None），
+            # 线程池满时会自动排队，不会阻塞主线程。
+            QThreadPool.globalInstance().start(task)
+            return
+        except RuntimeError:
+            # 线程池不可用（极端情况）：同步兜底，保证答疑仍可用
+            self._ai_pending = None
+            answer = self._ai.ask(question, context, board=board_dict)
+            self.statusBar().clearMessage()
+            self._ai_act.setEnabled(True)
+            QMessageBox.information(
+                self, "AI 教学答疑", answer + "\n\n--- 白板快照 ---\n" + context
+            )
+
+    def _on_ai_answer(self, answer):
+        """主线程槽：展示后台 AI 答疑结果，并解除防重复点击与状态栏提示。"""
+        pending = self._ai_pending
+        self._ai_pending = None
+        self._ai_act.setEnabled(True)
+        self.statusBar().clearMessage()
+        context = pending[2] if pending else ""
         QMessageBox.information(
             self, "AI 教学答疑", answer + "\n\n--- 白板快照 ---\n" + context
         )
