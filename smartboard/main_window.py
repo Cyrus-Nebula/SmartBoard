@@ -149,6 +149,70 @@ class _AITask(QRunnable):
         self._signals.answerReady.emit(answer)
 
 
+# ---------------------------------------------------------------------------
+# AI 答疑弹窗的白板快照展示上限（仅展示层，不影响 AI 分析上下文）
+#
+# 代码体检发现：_ask_ai / _on_ai_answer 把 board_dict_to_text 生成的整块
+# 白板快照原样贴在答疑答案后面。课堂板书会随授课持续累积，几十上百条笔迹
+# 时快照可达上百行，QMessageBox 被撑出屏幕，教师真正要看的「针对你的问题」
+# 回答反被挤到顶部看不见。这里对「弹窗展示」做自适应折叠：短快照逐字零回归，
+# 超限时保留概览行与前若干条并提示省略行数；传给 AITeacher / 远程后端的
+# context 仍为完整快照，AI 分析质量不受任何影响。
+# ---------------------------------------------------------------------------
+
+MAX_SNAPSHOT_LINES = 40       # 展示行数上限（含省略提示行）
+MAX_SNAPSHOT_CHARS = 3000     # 展示字符数上限
+SNAPSHOT_HEAD_LINES = 30      # 超限时优先保留的前部行数（含概览行）
+
+
+def compact_context_for_display(context, max_lines=MAX_SNAPSHOT_LINES,
+                                max_chars=MAX_SNAPSHOT_CHARS):
+    """把 AI 答疑的白板快照收敛到适合弹窗展示的长度（纯函数，兼容 Python 3.7）。
+
+    - 行数与字符数均在上限内：原样返回（逐字零回归，含空串）；
+    - 超限时保留前 min(SNAPSHOT_HEAD_LINES, max_lines) 行，并追加一行省略提示
+      （含总行数与实际展示行数），不把长行从中间切断；单行本身超过字符预算时
+      按字符截断并以「…」结尾，保证结果字符数受控；
+    - 非法入参（非 str / 非数值 / NaN / inf / <=0 的上限）安全兜底，绝不抛异常；
+    - 不修改入参，确定性输出，仅用标准库，便于独立单测。
+    """
+    if not isinstance(context, str):
+        return ""
+    try:
+        ml = int(max_lines)
+        mc = int(max_chars)
+    except (TypeError, ValueError, OverflowError):
+        ml, mc = MAX_SNAPSHOT_LINES, MAX_SNAPSHOT_CHARS
+    if ml < 1:
+        ml = MAX_SNAPSHOT_LINES
+    if mc < 1:
+        mc = MAX_SNAPSHOT_CHARS
+
+    lines = context.splitlines()
+    if len(lines) <= ml and len(context) <= mc:
+        return context
+
+    # ml 为含省略提示在内的总行数上限，故内容行最多 ml - 1 行
+    head = lines[:min(ml - 1, SNAPSHOT_HEAD_LINES)]
+    # 省略提示形如「…（共 N 行，此处仅展示前 M 行；完整快照已用于 AI 分析）」，
+    # 先按总行数估算其长度以预留字符预算，裁剪后再用实际展示行数回填。
+    notice_tpl = "…（共 %d 行，此处仅展示前 %%d 行；完整快照已用于 AI 分析）" % len(lines)
+    budget = max(1, mc - len(notice_tpl) - 4)
+    shown = []
+    used = 0
+    for line in head:
+        sep = 1 if shown else 0
+        if used + sep + len(line) > budget:
+            if shown:
+                break
+            # 首行即超预算：按字符截断并加省略号，避免返回空内容
+            line = line[:max(0, budget - sep - 1)] + "…"
+        shown.append(line)
+        used += sep + len(line)
+    notice = notice_tpl % len(shown)
+    return "\n".join(shown + [notice])
+
+
 class MainWindow(QMainWindow):
     def __init__(self, parent=None):
         super(MainWindow, self).__init__(parent)
@@ -823,16 +887,22 @@ class MainWindow(QMainWindow):
             self.statusBar().clearMessage()
             self._ai_act.setEnabled(True)
             QMessageBox.information(
-                self, "AI 教学答疑", answer + "\n\n--- 白板快照 ---\n" + context
+                self, "AI 教学答疑",
+                answer + "\n\n--- 白板快照 ---\n" + compact_context_for_display(context)
             )
 
     def _on_ai_answer(self, answer):
-        """主线程槽：展示后台 AI 答疑结果，并解除防重复点击与状态栏提示。"""
+        """主线程槽：展示后台 AI 答疑结果，并解除防重复点击与状态栏提示。
+
+        答案在前、白板快照在后；快照经 compact_context_for_display 收敛，
+        避免长板书把 AI 结论挤出弹窗可视区（传给 AI 的完整 context 不变）。
+        """
         pending = self._ai_pending
         self._ai_pending = None
         self._ai_act.setEnabled(True)
         self.statusBar().clearMessage()
         context = pending[2] if pending else ""
         QMessageBox.information(
-            self, "AI 教学答疑", answer + "\n\n--- 白板快照 ---\n" + context
+            self, "AI 教学答疑",
+            answer + "\n\n--- 白板快照 ---\n" + compact_context_for_display(context)
         )
