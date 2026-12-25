@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 from .whiteboard import WhiteboardScene, BACKGROUND_THEMES
 from .view import WhiteboardView
 from .ai_link import AITeacher, board_dict_to_text
-from .autosave import DraftManager, DEFAULT_INTERVAL_MS
+from .autosave import DraftManager, DEFAULT_INTERVAL_MS, atomic_write_text
 
 _PALETTE = ["#1A1A1A", "#E53935", "#1E88E5", "#43A047", "#FB8C00", "#8E24AA"]
 
@@ -774,13 +774,18 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(self.board.scene().to_json())
-            # 手动保存成功：草稿使命完成，清除并复位脏标记（避免重复提示恢复）
-            self._drafts.clear()
-            self._draft_dirty = False
-        except OSError as e:
+            # 原子落盘：覆盖已有白板文件时，先写同目录临时文件再 os.replace，
+            # 避免写入中途断电/磁盘满把教师先前保存的板书截断成坏文件。
+            ok = atomic_write_text(path, self.board.scene().to_json())
+        except (OSError, TypeError, ValueError) as e:
             QMessageBox.warning(self, "保存失败", str(e))
+            return
+        if not ok:
+            QMessageBox.warning(self, "保存失败", "保存失败，请检查路径与权限。")
+            return
+        # 手动保存成功：草稿使命完成，清除并复位脏标记（避免重复提示恢复）
+        self._drafts.clear()
+        self._draft_dirty = False
 
     def _load(self):
         path, _ = QFileDialog.getOpenFileName(

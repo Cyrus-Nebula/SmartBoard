@@ -841,11 +841,11 @@ class WhiteboardView(QGraphicsView):
         可无限缩放不失真；橡皮擦/荧光笔/变宽笔迹的语义由 svg_export 模块统一
         处理。本方法只读取场景数据并写文件，不改动任何笔迹、视图变换或序列化。
         """
+        from .autosave import atomic_write_text
         from .svg_export import scene_to_svg
         try:
             svg = scene_to_svg(self.scene(), padding=padding)
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(svg)
-            return True
+            # 与手动保存 / 草稿一致的原子落盘：覆盖已有 SVG 时不会中途截断旧文件
+            return atomic_write_text(path, svg)
         except (OSError, ValueError, TypeError):
             return False
