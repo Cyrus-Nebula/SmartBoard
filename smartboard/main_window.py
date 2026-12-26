@@ -5,6 +5,7 @@
 
 import json
 import os
+import tempfile
 
 from PySide6.QtCore import Qt, QSize, QTimer, QObject, QRunnable, QThreadPool, Signal
 from PySide6.QtGui import QColor, QAction, QKeySequence, QShortcut
@@ -213,6 +214,101 @@ def compact_context_for_display(context, max_lines=MAX_SNAPSHOT_LINES,
     return "\n".join(shown + [notice])
 
 
+# ---------------------------------------------------------------------------
+# 文件对话框路径记忆（保存 / 载入 / 导出）
+#
+# 代码体检发现：_save / _load / _export_svg / _export_with_scale 均把
+# QFileDialog 的起始路径硬编码为用户主目录。课堂连续授课时，教师每次按
+# Ctrl+S 保存、导出图片或载入上节课板书，都要重新定位到常用目录并重输文件名；
+# 反复覆盖同名板书时极易存错位置或产生多份副本。这里按用途记住「最近一次
+# 成功使用」的文件路径，下次对话框直接以该目录为起点并预填文件名，连续保存
+# 一键即可覆盖同一文件；仅在操作成功后记录，取消/失败不污染记忆，目录失效
+# （如 U 盘拔出）自动回退默认目录。纯逻辑，兼容 Python 3.7，对文件内容、
+# 序列化、渲染、导出管线零侵入。
+# ---------------------------------------------------------------------------
+
+DIALOG_ROLE_BOARD = "board"   # 保存 / 载入白板（.json）
+DIALOG_ROLE_PNG = "png"       # 导出图片 / 高清导出（.png）
+DIALOG_ROLE_SVG = "svg"       # 导出 SVG（.svg）
+DIALOG_ROLES = (DIALOG_ROLE_BOARD, DIALOG_ROLE_PNG, DIALOG_ROLE_SVG)
+
+
+def default_dialog_dir():
+    """返回文件对话框的默认起始目录（用户主目录，不可用时回退系统临时目录）。"""
+    try:
+        home = os.path.expanduser("~")
+        if home and os.path.isdir(home):
+            return home
+    except Exception:  # noqa: BLE001 —— 环境探测兜底
+        pass
+    return tempfile.gettempdir()
+
+
+def resolve_dialog_path(last_path, fallback=None):
+    """把上次选择的文件路径解析为本轮对话框起始路径（纯函数，兼容 Python 3.7）。
+
+    - last_path 为有效文件路径且所在目录存在：返回规范化绝对路径（含文件名，
+      QFileDialog 据此同时定位目录并预填文件名，连续 Ctrl+S 一键覆盖同一文件）；
+    - 目录不存在（U 盘拔出 / 目录被删）、last_path 指向目录或入参非法：安全回退
+      到 fallback（若存在且为目录）或默认目录，绝不把对话框指向无效路径；
+    - 仅用标准库 os / tempfile，无 Qt 依赖，不修改入参，确定性输出。
+    """
+    if isinstance(last_path, str) and last_path.strip():
+        try:
+            abs_path = os.path.abspath(os.path.expanduser(last_path))
+            directory = os.path.dirname(abs_path)
+            if directory and os.path.isdir(directory) and not os.path.isdir(abs_path):
+                return abs_path
+        except (OSError, ValueError, TypeError):
+            pass
+    if isinstance(fallback, str) and fallback.strip():
+        try:
+            fb = os.path.abspath(os.path.expanduser(fallback))
+            if os.path.isdir(fb):
+                return fb
+        except (OSError, ValueError, TypeError):
+            pass
+    return default_dialog_dir()
+
+
+class DialogPathMemory:
+    """按用途记住最近一次成功的文件对话框路径（纯逻辑，兼容 Python 3.7）。
+
+    仅在文件操作成功后调用 remember；取消或失败不污染记忆。start_path 读取时
+    会校验目录是否仍存在，失效则自动回退默认目录，避免对话框指向已删除位置。
+    """
+
+    def __init__(self):
+        self._last = {}
+
+    def get(self, role):
+        """返回该角色记住的路径（无记录 / 非法 role 返回 None）。"""
+        if not isinstance(role, str):
+            return None
+        return self._last.get(role)
+
+    def remember(self, role, path):
+        """记录一次成功路径；非法 role / path 忽略，返回是否记录成功。"""
+        if not isinstance(role, str) or not role:
+            return False
+        if not isinstance(path, str) or not path.strip():
+            return False
+        try:
+            abs_path = os.path.abspath(os.path.expanduser(path))
+        except (OSError, ValueError, TypeError):
+            return False
+        self._last[role] = abs_path
+        return True
+
+    def start_path(self, role):
+        """返回该角色本轮文件对话框应使用的起始路径。"""
+        return resolve_dialog_path(self.get(role))
+
+    def clear(self):
+        """清空全部记忆（便于测试与重置）。"""
+        self._last.clear()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, parent=None):
         super(MainWindow, self).__init__(parent)
@@ -225,6 +321,9 @@ class MainWindow(QMainWindow):
             "E 橡皮擦 · R 矩形 · O 椭圆 · L 激光笔 · Ctrl+Z 撤销"
         )
         self.setCentralWidget(self.board)
+
+        # 文件对话框路径记忆（保存/载入/导出），按用途隔离，首次回退用户目录
+        self._dialog_paths = DialogPathMemory()
 
         # AI 教学联动：默认本地答疑，可经环境变量接入远程后端
         self._ai = AITeacher()
@@ -769,7 +868,8 @@ class MainWindow(QMainWindow):
 
     def _save(self):
         path, _ = QFileDialog.getSaveFileName(
-            self, "保存白板", os.path.expanduser("~"), "白板文件 (*.json)"
+            self, "保存白板", self._dialog_paths.start_path(DIALOG_ROLE_BOARD),
+            "白板文件 (*.json)"
         )
         if not path:
             return
@@ -783,13 +883,15 @@ class MainWindow(QMainWindow):
         if not ok:
             QMessageBox.warning(self, "保存失败", "保存失败，请检查路径与权限。")
             return
-        # 手动保存成功：草稿使命完成，清除并复位脏标记（避免重复提示恢复）
+        # 手动保存成功：记住路径（下次 Ctrl+S 直接覆盖同一文件）并清除草稿
+        self._dialog_paths.remember(DIALOG_ROLE_BOARD, path)
         self._drafts.clear()
         self._draft_dirty = False
 
     def _load(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "载入白板", os.path.expanduser("~"), "白板文件 (*.json)"
+            self, "载入白板", self._dialog_paths.start_path(DIALOG_ROLE_BOARD),
+            "白板文件 (*.json)"
         )
         if not path:
             return
@@ -797,7 +899,8 @@ class MainWindow(QMainWindow):
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             self.board.scene().load_dict(data)
-            # 载入成功后以文件为当前基线：清除草稿并复位脏标记
+            # 载入成功后以文件为当前基线：记住路径、清除草稿并复位脏标记
+            self._dialog_paths.remember(DIALOG_ROLE_BOARD, path)
             self._drafts.clear()
             self._draft_dirty = False
         except (OSError, ValueError) as e:
@@ -818,7 +921,8 @@ class MainWindow(QMainWindow):
     def _export_svg(self):
         """导出 SVG 矢量图：无限缩放不失真，便于插入课件 / 论文 / 网页或二次编辑。"""
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出 SVG 矢量图", os.path.expanduser("~"), "SVG 矢量图 (*.svg)"
+            self, "导出 SVG 矢量图", self._dialog_paths.start_path(DIALOG_ROLE_SVG),
+            "SVG 矢量图 (*.svg)"
         )
         if not path:
             return
@@ -831,11 +935,14 @@ class MainWindow(QMainWindow):
             return
         if not ok:
             QMessageBox.warning(self, "导出失败", "SVG 保存失败，请检查路径与权限。")
+            return
+        self._dialog_paths.remember(DIALOG_ROLE_SVG, path)
 
     def _export_with_scale(self, scale, title):
         """导出实现：scale 为分辨率倍率，1.0 即原有「导出图片」行为。"""
         path, _ = QFileDialog.getSaveFileName(
-            self, title, os.path.expanduser("~"), "PNG 图片 (*.png)"
+            self, title, self._dialog_paths.start_path(DIALOG_ROLE_PNG),
+            "PNG 图片 (*.png)"
         )
         if not path:
             return
@@ -848,6 +955,8 @@ class MainWindow(QMainWindow):
             return
         if not ok:
             QMessageBox.warning(self, "导出失败", "图片保存失败，请检查路径与权限。")
+            return
+        self._dialog_paths.remember(DIALOG_ROLE_PNG, path)
 
     def _show_shortcut_help(self):
         """F1 / 工具栏「帮助」：弹出快捷键与课堂操作速查。

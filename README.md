@@ -136,6 +136,7 @@ QT_QPA_PLATFORM=offscreen python3 tests/test_projection_intent.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_nonfinite_coords.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_nonfinite_load.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_ai_async.py
+QT_QPA_PLATFORM=offscreen python3 tests/test_dialog_path_memory.py
 ```
 
 一键运行全部测试：
@@ -183,6 +184,7 @@ tests/test_projection_intent.py 投影就绪度自查测试（26 项：projectio
 tests/test_shortcut_help.py 课堂快捷键/操作速查测试（9 项：shortcut_help_text 纯函数分组/全键位/两列对齐/确定性/无副作用/非法入参兜底；主窗口 F1 与工具栏「帮助」弹出完整文本、文档与实际 QShortcut 绑定一致防漂移、弹出帮助零侵入）
 tests/test_ai_async.py       AI 答疑异步化测试（6 项：慢速本地后端下 _ask_ai 立即返回且主线程仍可书写、结果经信号回主线程展示、防重复点击与状态栏提示、远程不可达降级本地答疑、工作线程异常兜底、关闭窗口断开回调不弹窗、取消输入不启动任务、本地模式与旧版逐字零回归）
 tests/test_ai_display_context.py AI 答疑弹窗长快照折叠测试（10 项：compact_context_for_display 短快照逐字零回归/行数与字符上限/自定义上限/超长单行/非法阈值兜底/确定性；headless 端到端少量笔迹与旧版逐字一致、大量笔迹弹窗折叠但 AI 收到完整 context 且场景零污染、同步兜底路径同样折叠）
+tests/test_dialog_path_memory.py 文件对话框路径记忆测试（18 项：resolve_dialog_path / DialogPathMemory 纯逻辑默认目录/路径预填/目录失效自愈/非法入参兜底/角色隔离/确定性；headless 端到端保存·载入·PNG·高清导出·SVG 记住最近成功路径、取消与失败不污染记忆、首次调用零回归）
 ```
 
-全量 headless 测试共 **613 项**全部通过（`QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q`）。退出阶段偶发的 `bool_dealloc` 为当前 offscreen + C 扩展环境的已知终析告警，不影响测试结果（进程退出码 0）。
+全量 headless 测试共 **642 项**全部通过（`QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q`）。退出阶段偶发的 `bool_dealloc` 为当前 offscreen + C 扩展环境的已知终析告警，不影响测试结果（进程退出码 0）。
