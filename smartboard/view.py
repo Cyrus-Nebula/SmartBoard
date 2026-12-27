@@ -280,11 +280,14 @@ class WhiteboardView(QGraphicsView):
         event.accept()
 
     # -- 工具属性 --
-    def set_pen_color(self, color):
+    def set_pen_color(self, color, keep_tool=False):
         self.pen_color = QColor(color)
         # 选色即退出橡皮擦（橡皮以背景色覆盖，与画笔颜色无关）；荧光笔保留——
         # 因为荧光笔本身依赖颜色，选色只改高亮色、不退出荧光笔模式。
-        self.eraser = False
+        # keep_tool=True 供「背景改变自动保证笔色可见」这类非用户主动选色使用：
+        # 只同步笔色与光标环，不擅自退出橡皮擦/其它工具，避免课堂状态被意外切换。
+        if not keep_tool:
+            self.eraser = False
         self._sync_cursor()
 
     def set_pen_width(self, width):

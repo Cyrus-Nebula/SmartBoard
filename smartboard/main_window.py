@@ -653,7 +653,8 @@ class MainWindow(QMainWindow):
         """切换背景主题：先保证墨迹可辨，再由场景完成重着色与持久化数据更新。"""
         new_pen = self._visible_pen_color(hex_color, self._active_color)
         if new_pen != self._active_color:
-            self._pick_color(new_pen)  # 复用选色逻辑，同步颜色按钮与状态栏
+            # keep_tool=True：自动反相笔色不应把正在使用的橡皮擦等工具切掉
+            self._pick_color(new_pen, keep_tool=True)
         # 场景发 backgroundChanged，_on_background_changed 统一同步工具/状态栏
         self.board.scene().set_background(hex_color)
 
@@ -668,8 +669,23 @@ class MainWindow(QMainWindow):
         self._pick_background(BACKGROUND_THEMES[0][1])
 
     def _on_background_changed(self, hex_color):
-        """场景背景变化（工具栏 / 载入 / 草稿恢复）后同步按钮与状态栏。"""
+        """场景背景变化（工具栏 / 载入 / 草稿恢复）后同步按钮、笔色与状态栏。
+
+        代码体检发现：工具栏切换背景时 _pick_background 会先经 _visible_pen_color
+        保证当前笔色可辨，但「载入白板文件」与「草稿恢复」是由 scene.load_dict
+        直接调用 set_background 改变背景，绕过了这一步——黑板模式下（笔色已自动
+        反相为白）载入一份白板板书，笔色仍是白色，教师落笔完全看不见，且状态栏、
+        颜色按钮都显示正常，排查困难；反向（白底黑笔载入黑板文件）同理。
+
+        这里把「笔色可见性」统一收口到 backgroundChanged 信号：无论背景因何种
+        途径改变，只要当前笔色与新背景对比不足，就自动换为该主题建议墨色，且
+        用 keep_tool=True 只同步笔色与光标环、不改变当前工具。已有笔迹、序列化、
+        撤销与 PNG/SVG 导出完全不受影响，与工具栏切换路径幂等。
+        """
         self._active_bg = hex_color
+        new_pen = self._visible_pen_color(hex_color, self._active_color)
+        if new_pen != self._active_color:
+            self._pick_color(new_pen, keep_tool=True)
         self._refresh_bg_buttons()
         self._update_status()
 
@@ -683,12 +699,12 @@ class MainWindow(QMainWindow):
         self._update_status()
 
     # -- 回调 --
-    def _pick_color(self, hex_color):
-        self.board.set_pen_color(hex_color)
+    def _pick_color(self, hex_color, keep_tool=False):
+        self.board.set_pen_color(hex_color, keep_tool=keep_tool)
         self._active_color = hex_color
-        # 选色退出橡皮擦（橡皮与画笔颜色无关）；荧光笔保留——颜色即高亮色。
-        # 据此同步两个工具栏勾选态。
-        self._eraser_act.setChecked(False)
+        # 用户主动选色退出橡皮擦（橡皮与画笔颜色无关）；荧光笔保留——颜色即高亮色。
+        # keep_tool=True（背景改变自动反相笔色）时按视图实际状态同步，不误退橡皮擦。
+        self._eraser_act.setChecked(self.board.eraser if keep_tool else False)
         self._hl_act.setChecked(self.board.highlighter)
         self._sync_shape_buttons()
         self._refresh_color_buttons()
