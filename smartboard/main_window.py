@@ -232,6 +232,32 @@ DIALOG_ROLE_PNG = "png"       # 导出图片 / 高清导出（.png）
 DIALOG_ROLE_SVG = "svg"       # 导出 SVG（.svg）
 DIALOG_ROLES = (DIALOG_ROLE_BOARD, DIALOG_ROLE_PNG, DIALOG_ROLE_SVG)
 
+BOARD_EXTENSION = ".json"     # 白板文件统一后缀（与「载入」的 *.json 过滤器一致）
+BOARD_FILE_FILTER = "白板文件 (*.json);;所有文件 (*)"
+
+
+def ensure_board_extension(path, extension=BOARD_EXTENSION):
+    """为白板保存路径补齐 .json 后缀（纯函数，兼容 Python 3.7）。
+
+    代码体检发现：_export_svg / _export_with_scale 都会在保存前检查并补齐
+    .svg / .png 后缀，而 _save 直接把 QFileDialog 返回的路径交给磁盘写入；
+    QFileDialog 默认 defaultSuffix 为空（已实测），教师输入「第三章板书」这类
+    不带后缀的文件名时会落盘成无扩展名文件，随后「载入」对话框的 *.json 过滤器
+    根本看不到它——板书明明保存成功却「找不到、载不回」，课堂连续性受损。
+
+    - 已以 extension 结尾（忽略大小写）：原样返回，逐字零回归；
+    - 未带后缀：追加 extension，与 PNG/SVG 导出的规范化口径一致；
+    - 非法入参（None / 非 str / 空串 / 非法 extension）安全兜底，绝不抛异常；
+    - 仅做字符串规范化，不触碰文件系统、不修改入参、无 Qt 依赖，便于独立单测。
+    """
+    if not isinstance(path, str) or not path.strip():
+        return path
+    if not isinstance(extension, str) or not extension.startswith(".") or len(extension) < 2:
+        extension = BOARD_EXTENSION
+    if path.lower().endswith(extension.lower()):
+        return path
+    return path + extension
+
 
 def default_dialog_dir():
     """返回文件对话框的默认起始目录（用户主目录，不可用时回退系统临时目录）。"""
@@ -889,6 +915,9 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
+        # 与 PNG / SVG 导出一致：补齐 .json 后缀，避免「保存成功却因无后缀
+        # 被载入对话框的 *.json 过滤器隐藏」；已带后缀时逐字零回归。
+        path = ensure_board_extension(path)
         try:
             # 原子落盘：覆盖已有白板文件时，先写同目录临时文件再 os.replace，
             # 避免写入中途断电/磁盘满把教师先前保存的板书截断成坏文件。
@@ -907,7 +936,7 @@ class MainWindow(QMainWindow):
     def _load(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "载入白板", self._dialog_paths.start_path(DIALOG_ROLE_BOARD),
-            "白板文件 (*.json)"
+            BOARD_FILE_FILTER
         )
         if not path:
             return
