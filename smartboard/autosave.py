@@ -79,6 +79,44 @@ def _remove_quietly(path):
     return False
 
 
+def atomic_write_bytes(path, data):
+    # type: (str, bytes) -> bool
+    """把二进制数据原子写入 path（同目录临时文件 + fsync + os.replace）。
+
+    与 :func:`atomic_write_text` 共用同一套原子落盘口径，补齐 PNG 等二进制
+    导出路径的数据保护：覆盖已有图片时，旧图在 os.replace 成功之前始终逐字节
+    完好，即便中途断电、磁盘满或进程被杀也不会留下半截损坏的图片。
+
+    - 临时文件与目标文件同目录，保证 os.replace 为同一文件系统内的原子替换；
+    - 写后 flush + fsync 尽量落盘（不支持 fsync 的平台安全忽略）；
+    - 非法入参（非 str / 空路径 / 非 bytes 或 bytearray）或任何 IO 异常一律
+      返回 False 并清理临时文件，绝不抛给调用方，也不破坏目标文件既有内容；
+    - 纯标准库、无 Qt 依赖、兼容 Python 3.7，便于独立单测与多处复用。
+    """
+    if (not isinstance(path, str) or not path
+            or not isinstance(data, (bytes, bytearray))):
+        return False
+    tmp_path = path + ".tmp"
+    try:
+        directory = os.path.dirname(path) or "."
+        if not os.path.isdir(directory):
+            os.makedirs(directory)
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except (OSError, AttributeError):
+                # 某些平台/文件系统不支持 fsync，忽略即可，os.replace 仍原子
+                pass
+        os.replace(tmp_path, path)
+        return True
+    except (OSError, TypeError, ValueError):
+        # 写失败时尽量清理临时文件，避免残留；不影响目标文件既有内容
+        _remove_quietly(tmp_path)
+        return False
+
+
 def atomic_write_text(path, text):
     # type: (str, str) -> bool
     """把文本原子写入 path（同目录临时文件 + fsync + os.replace），成功返回 True。
@@ -93,27 +131,9 @@ def atomic_write_text(path, text):
       绝不抛给调用方，也不破坏目标文件既有内容；
     - 纯标准库、无 Qt 依赖、兼容 Python 3.7，便于独立单测与多处复用。
     """
-    if not isinstance(path, str) or not path or not isinstance(text, str):
+    if not isinstance(text, str):
         return False
-    tmp_path = path + ".tmp"
-    try:
-        directory = os.path.dirname(path) or "."
-        if not os.path.isdir(directory):
-            os.makedirs(directory)
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except (OSError, AttributeError):
-                # 某些平台/文件系统不支持 fsync，忽略即可，os.replace 仍原子
-                pass
-        os.replace(tmp_path, path)
-        return True
-    except (OSError, TypeError, ValueError):
-        # 写失败时尽量清理临时文件，避免残留；不影响目标文件既有内容
-        _remove_quietly(tmp_path)
-        return False
+    return atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def _now_iso():

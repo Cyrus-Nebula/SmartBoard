@@ -5,7 +5,7 @@
 
 import math
 
-from PySide6.QtCore import Qt, QPoint, QPointF, QRectF
+from PySide6.QtCore import Qt, QPoint, QPointF, QRectF, QBuffer, QIODevice
 from PySide6.QtGui import QBrush, QColor, QPen, QPainter, QPixmap, QTransform
 from PySide6.QtWidgets import QGraphicsView, QGraphicsPathItem
 
@@ -834,7 +834,20 @@ class WhiteboardView(QGraphicsView):
         self.scene().render(painter, target, rect, Qt.IgnoreAspectRatio)
         painter.end()
 
-        return pixmap.save(path, fmt)
+        # 原子落盘：与手动保存 / SVG 导出 / 草稿一致，覆盖已有 PNG 时先编码到
+        # 内存缓冲区，再写同目录临时文件并 os.replace，避免磁盘满/断电/中断把
+        # 教师上次导出的板书图片截断成损坏文件。编码参数与 pixmap.save(path, fmt)
+        # 完全一致，普通场景下图片内容逐字节相同（零回归）。
+        from .autosave import atomic_write_bytes
+        buf = QBuffer()
+        if not buf.open(QIODevice.WriteOnly):
+            return False
+        try:
+            if not pixmap.save(buf, fmt):
+                return False
+            return atomic_write_bytes(path, bytes(buf.data()))
+        finally:
+            buf.close()
 
     # -- SVG 矢量导出 --
     def export_svg(self, path, padding=24.0):
