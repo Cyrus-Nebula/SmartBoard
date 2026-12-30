@@ -385,6 +385,14 @@ class MainWindow(QMainWindow):
         self._draft_timer.timeout.connect(self._autosave_draft)
         self._draft_timer.start()
         self.board.scene().strokesChanged.connect(self._mark_draft_dirty)
+        # 背景主题也随白板文件 background 字段持久化（工具栏切换 / B 键 / 载入 /
+        # 草稿恢复均经 backgroundChanged 信号）。此前草稿脏标记只挂 strokesChanged，
+        # 仅切换背景而不落笔时不会被定时任务或退出保存写入：教师写完板书、自动保存
+        # 草稿后再切到黑板投影，未再落笔就崩溃/断电，重启恢复出的仍是切换前的白底，
+        # 与「草稿恢复与导出同源还原背景」的承诺不符。这里把背景变化一并收口到脏标记，
+        # 使 scene.to_dict() 的任何持久状态变化都能触发草稿原子落盘（同色/非法色
+        # 由 set_background 幂等拦截，不产生无谓磁盘写入）。
+        self.board.scene().backgroundChanged.connect(self._mark_draft_dirty)
 
         # 视图变换（缩放 / 适应内容）时同步刷新状态栏缩放百分比；
         # transformChanged 为 Qt 5.14+ 公共信号，PySide6 6.2.4 已具备。
