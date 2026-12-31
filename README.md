@@ -58,6 +58,8 @@ python main.py
 - **适应内容（一键总览）**：工具栏「适应内容」或 `Ctrl+F` 可一键把当前所有笔迹缩放并平移到刚好铺满视口，便于快速总览整块板书、投影讲解时迅速回到全貌。空白板自动退化为复位（缩放归 1、原点居中）。该操作**仅作用于视图变换**，对笔迹、橡皮擦、序列化与导出图片零侵入。
   - **遵守缩放软边界（新增）**：`fitInView` 会按内容尺寸一次性确定目标缩放，此前绕过了滚轮 / `Ctrl+±` 的 10%~800% 软边界——极小板书（如一个点、一条短线）一键总览可被放大到几十倍，导致变换矩阵数值膨胀、笔迹失真；巨幅板书可被缩到 10% 以下、缩成看不见的点。现由纯函数 `clamp_view_scale` 把目标缩放夹到同一 [10%, 800%] 区间，越界时以内容中心对齐；常规范围逐位沿用 `fitInView` 结果（零回归），所有缩放入口口径统一，有 16 项纯函数 + headless 用例覆盖。
 - **状态栏实时缩放百分比**：底部状态栏在原有「工具 / 颜色 / 线宽 / 笔迹数 / 可撤销·可重做」基础上新增「缩放 N%」实时读数，随滚轮缩放、适应内容与复位即时联动，投影/远端授课时一眼看清当前视图比例。
+  - **刷新信号链路修复（新增）**：此前主窗口连接的是 `QGraphicsView.transformChanged`——PySide6 中 `QGraphicsView` 并无该信号，连接时的 `AttributeError` 被 `try/except` 静默吞掉，导致状态栏缩放百分比实际只在笔迹变化等被动刷新时才更新，滚轮 / `Ctrl+±` / `Ctrl+F` / `Ctrl+0` 缩放后读数长期停留在旧值。现由 `WhiteboardView` 提供自有信号 `viewTransformChanged`，在 `zoomBy` / `reset_view` / `fit_to_content` 完成后显式发出并驱动 `_update_status`，刷新链路真实可靠，兼容 Python 3.7 / PySide6 6.2.4；笔迹数据、序列化、撤销与导出零侵入。
+- **载入 / 草稿恢复后自动总览板书（新增）**：视图的缩放与平移此前从不随场景替换复位——教师放大细节（如 400%）并平移后按 `Ctrl+O` 载入下一节课板书，或崩溃重启后恢复草稿时，新板书可能完全落在当前视口之外，状态栏却显示「笔迹 N 条」，极易被误判为载入失败。现载入成功与草稿恢复成功后统一调用 `fit_to_content()`，自动把可见板书缩放居中到视口内（遵守 10%~800% 缩放软边界，空板退化为复位 100%）；仅改变视图变换，对笔迹、序列化、撤销栈、草稿与 PNG/SVG 导出零侵入，载入失败路径仍保持原视图不变。
 - **AI 教学联动**：工具栏「AI 答疑」可将当前白板内容作为上下文向 AI 提问；默认本地规则答疑（无需联网即可演示）。已配置 `SMARTBOARD_AI_ENDPOINT`（及可选的 `SMARTBOARD_AI_KEY`）时，会经**标准库 `urllib` 真正发起一次 HTTP 请求**接入远程大模型——无需 `requests` 等第三方依赖，兼容 Python 3.7；请求带 8s 超时，响应兼容「纯文本 / `{"answer": ...}` / OpenAI 风格 `{"choices":[...]}`」三种格式；**任何网络异常、超时或畸形响应都会优雅降级到本地答疑**，绝不抛异常中断白板使用（密钥经 Bearer 头注入，不写死、不改动界面代码）。
   - **板面感知答疑（新增）**：本地答疑不再只是笼统提示，而是基于白板结构化统计（`analyze_board`）给出有针对性的教学建议——如实汇报「共 N 条内容（笔迹 M 条，含 K 处橡皮修正）、主要配色」，并据此提示「按步骤讲解 / 用不同颜色高亮关键结论」等；空白白板会额外提示先书写再提问。统计纯标准库实现、无 GUI 依赖，兼容 Python 3.7，便于单元覆盖。
   - **远程请求携带 stats 上下文（新增）**：调用远程后端时，请求体在原有 `question` / `context` 之外附带 `stats`（笔迹数、橡皮次数、配色分布等结构化摘要），让真实大模型更快把握板面规模与配色，无需逐行解析采样点文本；`context` 文本仍保留以兼容既有后端。
@@ -140,6 +142,7 @@ QT_QPA_PLATFORM=offscreen python3 tests/test_nonfinite_coords.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_nonfinite_load.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_ai_async.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_dialog_path_memory.py
+QT_QPA_PLATFORM=offscreen python3 tests/test_load_view_fit.py
 ```
 
 一键运行全部测试：
@@ -191,6 +194,7 @@ tests/test_dialog_path_memory.py 文件对话框路径记忆测试（18 项：re
 tests/test_pen_visibility_on_background.py 背景改变笔色可见性同步测试（14 项：_visible_pen_color 对比度规则与非法色兜底、set_pen_color(keep_tool=True) 保留工具并同步光标环、载入白板/黑板文件自动反相笔色与工具栏/状态栏联动、同色背景与高对比色零回归、已有笔迹序列化零侵入、工具栏与信号路径幂等、橡皮/荧光/形状/激光工具保持、草稿恢复同步）
 tests/test_board_file_extension.py 白板保存/载入扩展名口径统一测试（11 项：ensure_board_extension 纯函数补后缀/已带后缀大小写零回归/自定义与非法扩展名兜底/非法入参/确定性无副作用；headless 端到端无后缀保存补 .json 并可载入、已带后缀逐字零回归、连续保存覆盖同一文件、载入过滤器兼容历史无后缀板书、取消与保存失败不污染记忆与草稿、大写 .JSON 不重复补后缀）
 tests/test_background_draft_sync.py 背景切换与草稿联动测试（10 项：工具栏/B 键/load_dict 背景变化标记脏、同色与非法色幂等不写、自动保存与崩溃恢复还原背景、退出补存、橡皮与背景同源恢复、空板不写草稿、恢复后复位脏标记）
+tests/test_load_view_fit.py 载入/草稿恢复自动总览与视图变换信号测试（10 项：放大平移后载入板书自动进入视口且遵守缩放软边界、空板复位、载入失败保持原视图、草稿恢复自动总览、坏草稿不扰动视图、场景数据/撤销栈/草稿零侵入、状态栏缩放百分比随 viewTransformChanged 实时刷新含快捷键入口）
 ```
 
-全量 headless 测试共 **689 项**全部通过（`QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q`）。退出阶段偶发的 `bool_dealloc` 为当前 offscreen + C 扩展环境的已知终析告警，不影响测试结果（进程退出码 0）。
+全量 headless 测试共 **699 项**全部通过（`QT_QPA_PLATFORM=offscreen python3 -m pytest tests/ -q`）。退出阶段偶发的 `bool_dealloc` 为当前 offscreen + C 扩展环境的已知终析告警，不影响测试结果（进程退出码 0）。

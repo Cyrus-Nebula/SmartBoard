@@ -394,13 +394,11 @@ class MainWindow(QMainWindow):
         # 由 set_background 幂等拦截，不产生无谓磁盘写入）。
         self.board.scene().backgroundChanged.connect(self._mark_draft_dirty)
 
-        # 视图变换（缩放 / 适应内容）时同步刷新状态栏缩放百分比；
-        # transformChanged 为 Qt 5.14+ 公共信号，PySide6 6.2.4 已具备。
-        # 用 try 包一层以兼容更老环境，缺失该信号也不影响其余功能。
-        try:
-            self.board.transformChanged.connect(self._update_status)
-        except Exception:
-            pass
+        # 视图变换（缩放 / 适应内容 / 复位）时同步刷新状态栏缩放百分比。
+        # 使用 WhiteboardView 自有的 viewTransformChanged 信号：QGraphicsView
+        # 本身并无 transformChanged 信号，旧实现用 try/except 连接该不存在属性，
+        # 异常被静默吞掉，导致缩放后状态栏百分比长期停留在旧读数。
+        self.board.viewTransformChanged.connect(self._update_status)
 
     # -- 工具栏 --
     def _build_toolbar(self):
@@ -877,6 +875,11 @@ class MainWindow(QMainWindow):
             return False
         self._drafts.clear()
         self._draft_dirty = False
+        # 恢复后自动总览板书：视图的缩放/平移此前从不随草稿复位，若崩溃前
+        # 教师正放大讲解细节，重启恢复出的板书可能完全落在视口之外，看起来
+        # 像「恢复失败」。fit_to_content 遵守 [10%, 800%] 软边界、空板退化为
+        # reset_view，且只改视图变换，不触碰场景数据/序列化/撤销/导出。
+        self.board.fit_to_content()
         self._update_status()
         return True
 
@@ -956,6 +959,12 @@ class MainWindow(QMainWindow):
             self._dialog_paths.remember(DIALOG_ROLE_BOARD, path)
             self._drafts.clear()
             self._draft_dirty = False
+            # 载入后自动总览板书：此前只替换场景数据、不复位视图，教师在
+            # 放大/平移状态下按 Ctrl+O 载入下一节课板书时，新板书可能完全
+            # 落在视口之外，状态栏却显示「笔迹 N 条」，极易误判为载入失败。
+            # 仅作用于视图变换（遵守缩放软边界、空板退化为复位），对场景
+            # 笔迹、序列化、撤销栈、草稿与导出零侵入。
+            self.board.fit_to_content()
         except (OSError, ValueError) as e:
             QMessageBox.warning(self, "载入失败", str(e))
 

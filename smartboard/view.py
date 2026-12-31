@@ -5,7 +5,7 @@
 
 import math
 
-from PySide6.QtCore import Qt, QPoint, QPointF, QRectF, QBuffer, QIODevice
+from PySide6.QtCore import Qt, QPoint, QPointF, QRectF, QBuffer, QIODevice, Signal
 from PySide6.QtGui import QBrush, QColor, QPen, QPainter, QPixmap, QTransform
 from PySide6.QtWidgets import QGraphicsView, QGraphicsPathItem
 
@@ -119,6 +119,13 @@ def clamp_view_scale(scale, min_scale=MIN_ZOOM_SCALE, max_scale=MAX_ZOOM_SCALE):
 class WhiteboardView(QGraphicsView):
     """把鼠标轨迹实时采集为 Stroke，并在抬起时提交到场景。"""
 
+    # 视图变换（缩放 / 复位 / 适应内容）完成后发出，供主窗口刷新状态栏缩放百分比。
+    # QGraphicsView 在 PySide6 6.2.4 / 6.12 中并无 transformChanged 信号：旧实现
+    # 在主窗口用 try/except 连接它，AttributeError 被静默吞掉，导致状态栏百分比
+    # 不再随滚轮 / Ctrl+± / 适应内容 / 复位实时更新，只在笔迹变化时被动刷新。
+    # 本视图自有信号使刷新链路显式、可靠，兼容 Python 3.7 / PySide6 6.2.4。
+    viewTransformChanged = Signal()
+
     def __init__(self, scene=None, parent=None):
         # 注意：QGraphicsView 不会取得 scene 的所有权，必须保留 Python 引用，
         # 否则构造参数离开作用域后 scene 的 C++ 对象会被回收，scene() 返回 None。
@@ -220,6 +227,7 @@ class WhiteboardView(QGraphicsView):
             self.verticalScrollBar().value() - int(round(dy)))
         # 缩放改变了屏幕像素↔场景的映射，预览环直径需同步（否则不再匹配实际笔宽）
         self._sync_cursor()
+        self.viewTransformChanged.emit()
 
     def pan(self, dx_view, dy_view):
         """按屏幕像素位移平移画布（中键拖拽调用）。dx/dy 为视口像素增量。"""
@@ -234,6 +242,7 @@ class WhiteboardView(QGraphicsView):
         self.centerOn(0.0, 0.0)
         # 缩放归 1：预览环直径回到「线宽 == 屏幕像素」的原始状态
         self._sync_cursor()
+        self.viewTransformChanged.emit()
 
     def fit_to_content(self, padding=40.0):
         """缩放并平移视图，使所有笔迹内容刚好铺满视口（教学时一键总览整块板书）。
@@ -267,6 +276,7 @@ class WhiteboardView(QGraphicsView):
             self.setTransform(transform)
             self.centerOn(rect.center())
         self._sync_cursor()
+        self.viewTransformChanged.emit()
 
     def wheelEvent(self, event):
         """滚轮缩放：以光标为锚点平滑缩放（教学时放大细节、缩小总览）。"""
