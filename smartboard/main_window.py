@@ -4,6 +4,7 @@
 """
 
 import json
+import math
 import os
 import tempfile
 
@@ -572,7 +573,7 @@ class MainWindow(QMainWindow):
         # 实时缩放百分比：屏幕像素 ↔ 场景坐标的缩放系数 ×100（默认 100%）。
         # 只读视图变换矩阵，不改变任何笔迹/状态，完全无副作用。
         scale = self.board.transform().m11()
-        if scale <= 0.0:
+        if not math.isfinite(scale) or scale <= 0.0:
             scale = 1.0
         zoom_part = " | 缩放 %d%%" % int(round(scale * 100.0))
         bg_label = next(

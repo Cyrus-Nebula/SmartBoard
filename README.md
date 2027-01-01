@@ -59,6 +59,7 @@ python main.py
   - **遵守缩放软边界（新增）**：`fitInView` 会按内容尺寸一次性确定目标缩放，此前绕过了滚轮 / `Ctrl+±` 的 10%~800% 软边界——极小板书（如一个点、一条短线）一键总览可被放大到几十倍，导致变换矩阵数值膨胀、笔迹失真；巨幅板书可被缩到 10% 以下、缩成看不见的点。现由纯函数 `clamp_view_scale` 把目标缩放夹到同一 [10%, 800%] 区间，越界时以内容中心对齐；常规范围逐位沿用 `fitInView` 结果（零回归），所有缩放入口口径统一，有 16 项纯函数 + headless 用例覆盖。
 - **状态栏实时缩放百分比**：底部状态栏在原有「工具 / 颜色 / 线宽 / 笔迹数 / 可撤销·可重做」基础上新增「缩放 N%」实时读数，随滚轮缩放、适应内容与复位即时联动，投影/远端授课时一眼看清当前视图比例。
   - **刷新信号链路修复（新增）**：此前主窗口连接的是 `QGraphicsView.transformChanged`——PySide6 中 `QGraphicsView` 并无该信号，连接时的 `AttributeError` 被 `try/except` 静默吞掉，导致状态栏缩放百分比实际只在笔迹变化等被动刷新时才更新，滚轮 / `Ctrl+±` / `Ctrl+F` / `Ctrl+0` 缩放后读数长期停留在旧值。现由 `WhiteboardView` 提供自有信号 `viewTransformChanged`，在 `zoomBy` / `reset_view` / `fit_to_content` 完成后显式发出并驱动 `_update_status`，刷新链路真实可靠，兼容 Python 3.7 / PySide6 6.2.4；笔迹数据、序列化、撤销与导出零侵入。
+  - **滚轮缩放兼容与数值稳定性加固（新增）**：代码体检发现两处真实缺陷：① `wheelEvent` 读取 `QWheelEvent.pos()`，该接口在较新 PySide6（如 6.12）已移除，**每次滚轮缩放都会抛 `AttributeError`、滚轮完全失效**；现改用自 PySide6 6.2.4 即已提供的 `position().toPoint()`（保留 `pos()` 兜底），双版本兼容且锚点坐标逐位一致。② 异常巨大的滚轮增量直接算 `1.0015 ** (-delta)` 会 `OverflowError` 或下溢为 0；非法/非有限倍率（NaN/inf）写入 `QTransform` 后会把视图矩阵污染成 NaN，连带光标环直径与状态栏「缩放 N%」抛 `ValueError` 连环失效。现新增纯函数 `wheel_zoom_factor`（单次增量收敛到 ±600，常规 ±120 等逐位零回归、非法入参回退 1.0），并在 `zoomBy` 拒绝非有限倍率、自愈已污染矩阵，光标环 / 采样阈值 / 状态栏统一守护有限性。对笔迹、序列化、撤销、草稿与导出零侵入，兼容 Python 3.7 / PySide6 6.2.4，15 项纯函数与 headless 专项测试覆盖。
 - **载入 / 草稿恢复后自动总览板书（新增）**：视图的缩放与平移此前从不随场景替换复位——教师放大细节（如 400%）并平移后按 `Ctrl+O` 载入下一节课板书，或崩溃重启后恢复草稿时，新板书可能完全落在当前视口之外，状态栏却显示「笔迹 N 条」，极易被误判为载入失败。现载入成功与草稿恢复成功后统一调用 `fit_to_content()`，自动把可见板书缩放居中到视口内（遵守 10%~800% 缩放软边界，空板退化为复位 100%）；仅改变视图变换，对笔迹、序列化、撤销栈、草稿与 PNG/SVG 导出零侵入，载入失败路径仍保持原视图不变。
 - **AI 教学联动**：工具栏「AI 答疑」可将当前白板内容作为上下文向 AI 提问；默认本地规则答疑（无需联网即可演示）。已配置 `SMARTBOARD_AI_ENDPOINT`（及可选的 `SMARTBOARD_AI_KEY`）时，会经**标准库 `urllib` 真正发起一次 HTTP 请求**接入远程大模型——无需 `requests` 等第三方依赖，兼容 Python 3.7；请求带 8s 超时，响应兼容「纯文本 / `{"answer": ...}` / OpenAI 风格 `{"choices":[...]}`」三种格式；**任何网络异常、超时或畸形响应都会优雅降级到本地答疑**，绝不抛异常中断白板使用（密钥经 Bearer 头注入，不写死、不改动界面代码）。
   - **板面感知答疑（新增）**：本地答疑不再只是笼统提示，而是基于白板结构化统计（`analyze_board`）给出有针对性的教学建议——如实汇报「共 N 条内容（笔迹 M 条，含 K 处橡皮修正）、主要配色」，并据此提示「按步骤讲解 / 用不同颜色高亮关键结论」等；空白白板会额外提示先书写再提问。统计纯标准库实现、无 GUI 依赖，兼容 Python 3.7，便于单元覆盖。
@@ -143,6 +144,7 @@ QT_QPA_PLATFORM=offscreen python3 tests/test_nonfinite_load.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_ai_async.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_dialog_path_memory.py
 QT_QPA_PLATFORM=offscreen python3 tests/test_load_view_fit.py
+QT_QPA_PLATFORM=offscreen python3 tests/test_zoom_stability.py
 ```
 
 一键运行全部测试：

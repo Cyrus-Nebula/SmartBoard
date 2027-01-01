@@ -43,6 +43,46 @@ SHIFT_SNAP_DEG = 45.0
 MIN_ZOOM_SCALE = 0.1
 MAX_ZOOM_SCALE = 8.0
 
+# 滚轮缩放底数与单次角度增量上限（纯增量防护，常规滚轮逐位零回归）。
+# 课堂一体机/触控板偶尔会给出异常巨大的 angleDelta；旧实现直接计算
+# 1.0015 ** (-delta)，极端增量会 OverflowError（正无穷）或下溢为 0
+# （缩放完全无响应）。把单次增量夹到 ±600（≈ 2.46× / 0.41×，
+# 仍受 [10%, 800%] 总边界约束）即可杜绝溢出，而常规滚轮步长
+# （±120 及其数倍）完全不受影响。
+WHEEL_ZOOM_BASE = 1.0015
+MAX_WHEEL_DELTA = 600.0
+
+
+def wheel_zoom_factor(delta, base=WHEEL_ZOOM_BASE, max_delta=MAX_WHEEL_DELTA):
+    """把滚轮角度增量换算为安全、有限的缩放倍率（纯函数，兼容 Python 3.7）。
+
+    - |delta| <= max_delta：严格返回 base ** (-delta)，与旧行为逐位一致（零回归）；
+    - |delta| > max_delta：夹到 [-max_delta, max_delta] 后换算，避免浮点幂运算
+      溢出 OverflowError 或下溢为 0，使极端滚轮仍能向边界顺畅缩放；
+    - 非法入参（None / 非数值 / NaN / inf / base<=0 / max_delta<=0）安全回退 1.0，
+      绝不抛异常；结果恒为有限正数。
+
+    仅用标准库 math，无 Qt / GUI 依赖，可独立单元验证。
+    """
+    try:
+        d = float(delta)
+        b = float(base)
+        m = float(max_delta)
+    except (TypeError, ValueError, OverflowError):
+        return 1.0
+    if (math.isnan(d) or math.isinf(d)
+            or math.isnan(b) or math.isinf(b) or b <= 0.0
+            or math.isnan(m) or math.isinf(m) or m <= 0.0):
+        return 1.0
+    d = max(-m, min(m, d))
+    try:
+        factor = b ** (-d)
+    except OverflowError:
+        return 1.0
+    if not math.isfinite(factor) or factor <= 0.0:
+        return 1.0
+    return factor
+
 
 def clamp_zoom_factor(current_scale, factor,
                       min_scale=MIN_ZOOM_SCALE, max_scale=MAX_ZOOM_SCALE):
@@ -202,12 +242,27 @@ class WhiteboardView(QGraphicsView):
         实现上先以视图中心为锚 scale（保持中心场景点不动），再通过滚动条补偿把
         锚点的场景坐标拉回原位置；所有视图变换都不影响场景中的笔迹、预览环与导出。
         """
-        if factor <= 0.0:
+        # 数值健康守卫：非法/非有限倍率绝不能进入 QTransform，否则缩放矩阵被
+        # 污染为 NaN，光标环直径、状态栏「缩放 N%」与后续所有视图操作连环失效。
+        try:
+            f = float(factor)
+        except (TypeError, ValueError, OverflowError):
             return
+        if not math.isfinite(f) or f <= 0.0:
+            return
+        factor = f
+        cur_scale = self.transform().m11()
+        if not math.isfinite(cur_scale) or cur_scale <= 0.0:
+            # 视图矩阵已被外部污染：先自愈复位到 1:1，保证后续缩放可用
+            self.setTransform(QTransform())
+            self.centerOn(0.0, 0.0)
+            cur_scale = 1.0
         # 缩放软边界：仅在目标越过 [10%, 800%] 时收紧本次倍率，防止放大到变换
         # 矩阵失稳 / 缩小到板书变成看不见的点。常规缩放 effective == factor，
         # 下面所有计算仍使用原倍率，逐位零侵入（锚点聚焦、光标手感完全不变）。
-        effective = clamp_zoom_factor(self.transform().m11(), factor)
+        effective = clamp_zoom_factor(cur_scale, factor)
+        if not math.isfinite(effective) or effective <= 0.0:
+            return
         factor = effective
         vp = self.viewport().rect()
         if anchor_view is None:
@@ -284,9 +339,16 @@ class WhiteboardView(QGraphicsView):
         if delta == 0:
             super(WhiteboardView, self).wheelEvent(event)
             return
-        # 平滑缩放：每 1/8 度对应一个接近 1 的底数，惯用滚轮步长（120）≈ 放大 20%
-        factor = 1.0015 ** (-delta)
-        self.zoomBy(factor, event.pos())
+        # 平滑缩放：每 1/8 度对应一个接近 1 的底数，惯用滚轮步长（120）≈ 放大 20%；
+        # wheel_zoom_factor 对常规增量逐位零回归、对异常大增量收敛防溢出
+        factor = wheel_zoom_factor(delta)
+        # QWheelEvent.pos() 在 Qt 6 新版（如 PySide6 6.12）已移除，滚轮缩放会
+        # 抛 AttributeError 完全失效；position() 自 Qt 5.14 / PySide6 6.2.4
+        # 即已提供，与旧 pos() 同为视口局部坐标，双版本兼容。保留 pos() 兜底。
+        # mapToScene 只接受 QPoint，故用 toPoint() 取整（与旧 pos() 逐位一致）
+        anchor = (event.position().toPoint() if hasattr(event, "position")
+                  else event.pos())
+        self.zoomBy(factor, anchor)
         event.accept()
 
     # -- 工具属性 --
@@ -427,7 +489,7 @@ class WhiteboardView(QGraphicsView):
         橡皮擦模式下改用「红色虚线」样式并匹配橡皮宽度，提示擦除范围。
         """
         scale = self.transform().m11()
-        if scale <= 0.0:
+        if not math.isfinite(scale) or scale <= 0.0:
             scale = 1.0
         if self.eraser:
             # 橡皮擦：环直径 = 橡皮宽度 × 缩放；红色虚线样式突出擦除范围
@@ -445,7 +507,7 @@ class WhiteboardView(QGraphicsView):
         使任意缩放下笔迹密度与手感一致。为避免极端缩放下的病态值，夹在 [0.5, 4] 场景像素。
         """
         scale = self.transform().m11()
-        if scale <= 0.0:
+        if not math.isfinite(scale) or scale <= 0.0:
             scale = 1.0
         return max(0.5, min(4.0, 1.0 / scale))
 
